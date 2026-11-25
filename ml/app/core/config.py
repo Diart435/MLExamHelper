@@ -13,7 +13,9 @@ class Settings(BaseSettings):
     # Имя поля `openrouter_api_key` и env `OPENROUTER_API_KEY` оставлены как
     # есть: на них завязаны docker-compose и код, переименование — вне задачи.
     openrouter_api_key: str
-    llm_model: str = "minimax/minimax-m3:free"
+    # Дефолт обязан быть рабочим id RouterAI: у провайдера нет бесплатных
+    # моделей с суффиксом ":free" (такой id отдаёт HTTP 400 "Model not found").
+    llm_model: str = "deepseek/deepseek-v4.1-flash-1017"
     embed_model: str = "openai/text-embedding-3-small"
     base_url: str = "https://routerai.ru/api/v1"
 
