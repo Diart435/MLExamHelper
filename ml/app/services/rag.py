@@ -1,10 +1,10 @@
-import uuid
 from dataclasses import dataclass
 
 import numpy as np
 from loguru import logger
 
-from app.services.chunker import split_text
+from app.services import chunk_filter
+from app.services.chunker import PAGE_BREAK, detect_heading, split_text_with_spans
 from app.services.embeddings import EmbeddingsClient
 from app.services.llm import LLMClient
 from app.services.reranker import Reranker
@@ -34,12 +34,19 @@ class ChunkRef:
     Метка нужна потому, что модель не выдумывает UUID: в JSON Schema метка
     задаётся enum'ом реальных меток, поэтому вопрос не может сослаться на
     несуществующий чанк.
+
+    `page_number` и `heading` — структура документа (страница и раздел),
+    нужна для привязки вопроса к источнику. Значения по умолчанию оставлены
+    для совместимости с прежними позиционными конструкторами.
     """
 
     __test__ = False  # не pytest-класс
     ref: str
     chunk_id: str
     text: str
+    page_number: int | None = None
+    heading: str | None = None
+    ordinal: int = 0
 
 
 class RAGService:
@@ -73,19 +80,111 @@ class RAGService:
         self.chunk_size = chunk_size
         self.chunk_overlap = chunk_overlap
 
+    # ---- индексация -----------------------------------------------------
+
+    @staticmethod
+    def _split_pages(text: str) -> tuple[str, list[tuple[int, int, int]]]:
+        """Разделить текст на страницы по маркеру `PAGE_BREAK`.
+
+        Возвращает (текст без маркеров, список диапазонов (start, end,
+        page_number)). Если маркеров нет — единственная страница с
+        `page_number = None`: для не-PDF форматов номер страницы неизвестен,
+        и `None` честнее, чем выдуманная «1».
+        """
+        if PAGE_BREAK not in text:
+            return text, [(0, len(text), None)]
+
+        pages: list[str] = []
+        parts = text.split(PAGE_BREAK)
+        for part in parts:
+            # Разделитель `\n\f\n` — три символа; сам маркер — один.
+            # Отрезаем окружающие переводы строк, они не содержат текста.
+            pages.append(part.strip("\n"))
+        joined = "\n\n".join(pages)
+        # Смещения считаем по уже склеенному тексту: иначе они разъедутся
+        # с `joined` (страницы склеиваются разделителем длиной 2, а в
+        # исходнике между ними было три символа) и номер страницы уедет.
+        ranges: list[tuple[int, int, int]] = []
+        pos = 0
+        for i, page in enumerate(pages):
+            start = pos
+            end = pos + len(page)
+            ranges.append((start, end, i + 1))
+            pos = end + 2  # длина разделителя между страницами
+        return joined, ranges
+
+    @staticmethod
+    def _page_for_offset(ranges: list[tuple[int, int, int]], offset: int) -> int | None:
+        """Страница, в диапазон которой попал offset."""
+        for start, end, page in ranges:
+            if start <= offset < end:
+                return page
+        return None
+
+    @staticmethod
+    def _heading_before(text: str, offset: int, window: int = 10) -> str | None:
+        """Заголовок раздела перед началом чанка.
+
+        Берём последние ~10 непустых строк текста до смещения и ищем среди
+        них последнюю строку-заголовок.
+        """
+        prefix = text[:offset]
+        lines = [ln for ln in prefix.split("\n") if ln.strip()]
+        return detect_heading(lines[-window:])
+
     async def index_material(self, material_id: str | int, text: str) -> int:
-        """Chunk + embed + store under given material_id. Returns chunks count."""
+        """Нарезать, почистить, эмбеддингировать и сохранить материал.
+
+        Возвращает число **полезных** чанков (без мусора и дублей).
+
+        Порядок шагов важен:
+          1. страницы восстанавливаются по маркеру `PAGE_BREAK` — без этого
+             номера страниц в БД не будет;
+          2. текст режется на чанки со смещениями (`split_text_with_spans`);
+          3. каждый чанк чистится от служебных строк; мусор и дубли
+             (следствие `overlap`) выбрасываются;
+          4. эмбеддинги считаются **только по оставшимся** чанкам — не
+             тратим запросы на мусор;
+          5. `chunk_id` детерминированный (`<material_id>:<ordinal>`), поэтому
+             повторный ingest перезапишет те же строки, а не заведёт дубли.
+        """
         mid = str(material_id)
-        chunks = split_text(text, self.chunk_size, self.chunk_overlap)
-        if not chunks:
+        if not text or not text.strip():
+            logger.warning(f"No text to index for material {mid}")
+            return 0
+
+        joined, page_ranges = self._split_pages(text)
+        raw_chunks = split_text_with_spans(joined, self.chunk_size, self.chunk_overlap)
+        if not raw_chunks:
             logger.warning(f"No chunks produced for material {mid}")
             return 0
-        vectors = await self.embeddings.embed_batch(chunks)
-        for chunk_text, vec in zip(chunks, vectors):
-            chunk_id = f"{mid}:{uuid.uuid4().hex[:8]}"
-            await self._store.add(chunk_id, chunk_text, np.asarray(vec), mid)
-        logger.info(f"Indexed {len(chunks)} chunks for material {mid}")
-        return len(chunks)
+
+        kept: list[tuple[str, int | None, str | None]] = []
+        previous_text = ""
+        for chunk_text, start in raw_chunks:
+            cleaned = chunk_filter.clean_text(chunk_text)
+            if chunk_filter.is_noise(cleaned):
+                continue
+            if previous_text and chunk_filter.is_duplicate(cleaned, previous_text):
+                continue
+            page = self._page_for_offset(page_ranges, start)
+            heading = self._heading_before(joined, start)
+            kept.append((cleaned, page, heading))
+            previous_text = cleaned
+
+        if not kept:
+            logger.warning(f"All chunks for material {mid} turned out to be noise")
+            return 0
+
+        vectors = await self.embeddings.embed_batch([t for t, _p, _h in kept])
+        for ordinal, ((chunk_text, page, heading), vec) in enumerate(zip(kept, vectors)):
+            chunk_id = f"{mid}:{ordinal:06d}"
+            await self._store.add(
+                chunk_id, chunk_text, np.asarray(vec), mid,
+                page_number=page, heading=heading, ordinal=ordinal,
+            )
+        logger.info(f"Indexed {len(kept)} chunks for material {mid}")
+        return len(kept)
 
     async def has_material(self, material_id: str | int) -> bool:
         return await self._store.has_material(str(material_id))
@@ -93,17 +192,40 @@ class RAGService:
     async def indexed_materials(self) -> set[str]:
         return await self._store.materials_indexed()
 
+    # ---- отбор чанков ----------------------------------------------------
+
+    @staticmethod
+    def _spread_indices(total: int, limit: int) -> list[int]:
+        """Равномерно выбрать `limit` индексов из диапазона `0..total-1`.
+
+        Зачем: раньше брались первые N чанков документа, и вторая половина
+        лекции в тест не попадала **никогда**. Равномерная выборка покрывает
+        весь документ. Индексы строго возрастают, поэтому порядок
+        документа сохраняется.
+        """
+        if limit <= 0 or total <= 0:
+            return []
+        if total <= limit:
+            return list(range(total))
+        if limit == 1:
+            return [0]
+        step = (total - 1) / (limit - 1)
+        return sorted({int(round(i * step)) for i in range(limit)})
+
     async def context_for_materials(
         self,
         material_ids: list[str | int],
-        max_chunks_total: int = 60,
+        max_chunks_total: int = 120,
     ) -> list[tuple[str, list[ChunkRef]]]:
         """Собрать контекст по списку материалов для генерации теста.
 
         Возвращает список кортежей (material_id, [ChunkRef]) в исходном
-        порядке. Чанки берутся в порядке chunk_id (≈ порядок появления в
-        исходном документе). Per-material лимит распределяется равномерно
+        порядке материалов. Per-material лимит распределяется равномерно
         (max_chunks_total // N), минимум 2 чанка на материал.
+
+        Чанки берутся **размазанными по всему документу**, а не префиксом:
+        материал на 400 чанков при лимите 120 раньше давал только первые 120
+        (т.е. первую треть лекции), и вторая половина в тест не попадала.
 
         Метки (`C1`, `C2`, …) сквозные на весь контекст, не на материал: в
         дайджесте они однозначно указывают на чанк, и вопрос ссылается ровно
@@ -119,7 +241,42 @@ class RAGService:
         out: list[tuple[str, list[ChunkRef]]] = []
         counter = 0
         for mid in ids:
-            hits = await self._store.get_chunks(mid, limit=per_mat)
+            all_hits = await self._store.get_chunks(mid)
+            if not all_hits:
+                continue
+            idxs = self._spread_indices(len(all_hits), per_mat)
+            chunks: list[ChunkRef] = []
+            for i in idxs:
+                h = all_hits[i]
+                counter += 1
+                chunks.append(ChunkRef(
+                    ref=f"C{counter}",
+                    chunk_id=normalize_chunk_id(h.chunk_id),
+                    text=h.text,
+                    page_number=h.page_number,
+                    heading=h.heading,
+                    ordinal=h.ordinal,
+                ))
+            out.append((mid, chunks))
+        return out
+
+    async def all_chunks_for_materials(
+        self, material_ids: list[str | int]
+    ) -> list[tuple[str, list[ChunkRef]]]:
+        """Все чанки всех материалов в порядке документа, с теми же сквозными
+        метками `C1…`, что и в `context_for_materials`.
+
+        Нужно для гибрида «маленький документ → целиком, большой → map-reduce»:
+        сначала смотрим, сколько чанков (см. `count_material_chunks`), и если
+        материал небольшой, отдаём его в контекст целиком, а не размазываем.
+        """
+        ids = [str(m) for m in material_ids]
+        if not ids:
+            return []
+        out: list[tuple[str, list[ChunkRef]]] = []
+        counter = 0
+        for mid in ids:
+            hits = await self._store.get_chunks(mid)
             if not hits:
                 continue
             chunks: list[ChunkRef] = []
@@ -129,9 +286,22 @@ class RAGService:
                     ref=f"C{counter}",
                     chunk_id=normalize_chunk_id(h.chunk_id),
                     text=h.text,
+                    page_number=h.page_number,
+                    heading=h.heading,
+                    ordinal=h.ordinal,
                 ))
             out.append((mid, chunks))
         return out
+
+    async def count_material_chunks(self, material_ids: list[str | int]) -> int:
+        """Суммарное число чанков по материалам."""
+        ids = [str(m) for m in material_ids]
+        if not ids:
+            return 0
+        total = 0
+        for mid in ids:
+            total += await self._store.get_chunk_count(mid)
+        return total
 
     async def answer(
         self,
