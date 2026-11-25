@@ -58,11 +58,11 @@ async def _ensure_parents(store: PgVectorStore) -> None:
         await _exec(
             store,
             """INSERT INTO materials
-               (material_id, course_id, type_material, title, source_uri,
+               (material_id, course_id, user_id, type_material, title, source_uri,
                 status_material, material_size)
-               VALUES ($1, $2, 'file', $3, 's3://test/x', 'processing', 1)
+               VALUES ($1, $2, $3, 'file', $4, 's3://test/x', 'processing', 1)
                ON CONFLICT (material_id) DO NOTHING""",
-            mid, TEST_COURSE, title,
+            mid, TEST_COURSE, TEST_USER, title,
         )
 
 
@@ -153,3 +153,47 @@ async def test_pgvector_get_chunks_returns_text(pg_store):
 async def test_pgvector_rejects_non_uuid_material_id(pg_store):
     with pytest.raises(ValueError, match="material_id must be a UUID"):
         await pg_store.add("test-pgstore:c1", "x", _unit_vec(axis=0), "15716")
+
+
+@pytest.mark.asyncio
+async def test_pgvector_stores_page_and_heading(pg_store):
+    """Колонки `page_number`/`heading` в `material_chunks` должны
+    заполняться, иначе привязка вопроса к странице/разделу невозможна."""
+    await pg_store.add(
+        "test-pgstore:pg1", "текст", _unit_vec(axis=0), MID,
+        page_number=7, heading="ГЛАВА 2. ВЕКТОРЫ", ordinal=0,
+    )
+    chunks = await pg_store.get_chunks(MID)
+    assert len(chunks) == 1
+    assert chunks[0].page_number == 7
+    assert chunks[0].heading == "ГЛАВА 2. ВЕКТОРЫ"
+    assert chunks[0].ordinal == 0
+
+
+@pytest.mark.asyncio
+async def test_pgvector_chunk_order_follows_document(pg_store):
+    """Порядок чанков — по порядку документа, а не по случайному UUID."""
+    for i in range(5):
+        await pg_store.add(
+            f"test-pgstore:ord{i}", f"чанк {i}", _unit_vec(axis=0), MID, ordinal=i,
+        )
+    chunks = await pg_store.get_chunks(MID)
+    assert [c.text for c in chunks] == [f"чанк {i}" for i in range(5)]
+
+
+@pytest.mark.asyncio
+async def test_pgvector_get_chunk_count(pg_store):
+    assert await pg_store.get_chunk_count(MID) == 0
+    await pg_store.add("test-pgstore:cnt1", "a", _unit_vec(axis=0), MID)
+    await pg_store.add("test-pgstore:cnt2", "b", _unit_vec(axis=1), MID)
+    assert await pg_store.get_chunk_count(MID) == 2
+
+
+@pytest.mark.asyncio
+async def test_pgvector_reingest_does_not_duplicate(pg_store):
+    """Тот же chunk_id при повторном ingest → обновление, а не новая строка."""
+    await pg_store.add("test-pgstore:re1", "первый", _unit_vec(axis=0), MID, ordinal=0)
+    await pg_store.add("test-pgstore:re1", "изменённый", _unit_vec(axis=0), MID, ordinal=0)
+    chunks = await pg_store.get_chunks(MID)
+    assert len(chunks) == 1
+    assert chunks[0].text == "изменённый"
