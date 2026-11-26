@@ -83,6 +83,15 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 CONTRACTS_DIR = REPO_ROOT / "ml" / "docs" / "contracts"
 EXAMPLES_DIR = CONTRACTS_DIR / "examples"
 
+# `ml/docs/` ведётся локально и в репозиторий не коммитится (см. .gitignore),
+# поэтому в свежем клоне схем нет. Тогда проверять нечего — модуль пропускается
+# целиком, как это уже сделано в backend-тесте MlContractExamplesTest.
+# Источник правды контракта — `ml/app/contracts.py`, схемы генерируются из него.
+pytestmark = pytest.mark.skipif(
+    not CONTRACTS_DIR.is_dir(),
+    reason=f"нет каталога со схемами контракта: {CONTRACTS_DIR}",
+)
+
 # Каналы под контрактом: (внутренний тип задачи, направление).
 # `rag_question` — legacy-канал, контракта у него нет (см. CLAUDE.md).
 CONTRACT_CHANNELS: tuple[tuple[str, str], ...] = (

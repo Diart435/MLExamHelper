@@ -23,6 +23,11 @@ tests/.pytest_cache/
 .pytest_cache/
 tests/.env.qa
 
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
 
 *.class
 *.jar
@@ -67,3 +72,17 @@ coverage/
 jacoco/
 
 .wslconfig
+
+# Следы Claude Code и локальных инструментов — в удалённый репозиторий не идут.
+.claude/
+.playwright-mcp/
+CLAUDE.md
+AGENTS.md
+.mcp.json
+
+# Postman: коллекции стенда, конфиг воркспейса и глобалы.
+.postman/
+postman/
+
+# Документация ведётся локально.
+docs/
