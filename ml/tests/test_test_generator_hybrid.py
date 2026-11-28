@@ -10,6 +10,11 @@
   - каждый вопрос привязан к блоку, из которого взят его факт;
   - темы чередуются: вопросы по одной теме не стоят подряд.
 
+Размер теста на обоих путях считает КОД по объёму материала
+(`test_size.py`): число страниц → число вопросов. Поэтому фикстуры
+задают чанкам реальные номера страниц (примерно три чанка на страницу) —
+иначе объём материала не считается и размер не выводится.
+
 Без реального провайдера LLM — мокаем LLMClient.
 """
 
@@ -23,7 +28,6 @@ import numpy as np
 import pytest
 
 from app.contracts import CreateTestTask
-from app.services.llm import LLMClient
 from app.services.rag import RAGService
 from app.services.test_generator import (
     MAX_CONTEXT_CHUNKS,
@@ -31,6 +35,7 @@ from app.services.test_generator import (
     question_mix,
     spread_types,
 )
+from app.services.test_size import questions_for_pages
 from app.services.vector_store import InMemoryVectorStore, normalize_chunk_id
 
 
@@ -39,6 +44,10 @@ TOPICS = ["тема A", "тема B", "тема C"]
 LABELS_RE = re.compile(r"\[(C\d+)\]")
 # В map-промпте метки идут списком без скобок: «Метки блоков: C1, C2, …».
 BARE_LABELS_RE = re.compile(r"C\d+")
+
+# Сколько чанков на страницу в фикстурах: примерно столько, сколько даёт
+# нарезка PDF средней плотности. Номера страниц нужны для расчёта объёма.
+CHUNKS_PER_PAGE = 3
 
 
 class _StubEmbeddings:
@@ -54,6 +63,10 @@ async def _rag_with_chunks(count: int) -> RAGService:
 
     Порядок важен: по нему считаются метки C1… и по нему же видно, покрывает
     ли тест документ целиком.
+
+    У каждого чанка проставлен номер страницы (примерно `CHUNKS_PER_PAGE`
+    чанков на страницу) — по нему код считает объём материала, а по объёму —
+    размер теста.
     """
     store = InMemoryVectorStore()
     rag = RAGService(store=store, embeddings=_StubEmbeddings(), llm=MagicMock())
@@ -63,9 +76,15 @@ async def _rag_with_chunks(count: int) -> RAGService:
             f"текст блока {i} — раздел {i // 10}, тема {TOPICS[i % len(TOPICS)]}",
             np.random.rand(8).astype(np.float32),
             str(MATERIAL_ID),
+            page_number=i // CHUNKS_PER_PAGE + 1,
             ordinal=i,
         )
     return rag
+
+
+def _pages_of(count: int) -> int:
+    """Сколько страниц в материале из `count` чанков (3 чанка на страницу)."""
+    return -(-count // CHUNKS_PER_PAGE)
 
 
 def _map_payload(user_message: str) -> str:
@@ -116,12 +135,13 @@ def _test_payload(n: int, difficulty: str) -> str:
 
 
 def _planner_payload(num_questions: int) -> str:
+    """Ответ планировщика: темы с количеством вопросов на каждую."""
+    half = num_questions // 2
     return json.dumps(
         {
-            "num_questions": num_questions,
             "topics": [
-                {"topic": "тема A", "count": num_questions // 2},
-                {"topic": "тема B", "count": num_questions - num_questions // 2},
+                {"topic": "тема A", "count": half},
+                {"topic": "тема B", "count": num_questions - half},
             ],
         },
         ensure_ascii=False,
@@ -129,10 +149,12 @@ def _planner_payload(num_questions: int) -> str:
 
 
 class _FakeLLM:
-    """Мок LLM, который различает вызовы по схеме.
+    """Мок LLM, который различает вызовы по требуемой схеме.
 
     Схемы у трёх вызовов разные и непересекающиеся: у map-фазы в свойствах
-    `facts`, у планировщика — `num_questions`, у генератора — `questions`.
+    `facts`, у планировщика — `topics`, у генератора — `questions`. Раньше
+    планировщик отличался полем `num_questions`, но поля больше нет: размер
+    считает код, и в схеме ответа модели остались одни `topics`.
     """
 
     def __init__(self, test_payload: str, planner_payload: str | None = None) -> None:
@@ -152,7 +174,7 @@ class _FakeLLM:
         if "facts" in props:
             self.map_calls += 1
             raw = _map_payload(user_message)
-        elif "num_questions" in props:
+        elif "topics" in props:
             self.planner_calls += 1
             raw = self.planner_payload or _planner_payload(6)
         else:
@@ -172,7 +194,9 @@ class TestFastPath:
     @pytest.mark.asyncio
     async def test_small_material_uses_planner_and_whole_text(self):
         rag = await _rag_with_chunks(10)
-        llm = _FakeLLM(_test_payload(6, "medium"), _planner_payload(6))
+        # 10 чанков по 3 на страницу → 4 страницы → 8 вопросов по объёму.
+        expected_n = questions_for_pages(_pages_of(10))
+        llm = _FakeLLM(_test_payload(expected_n, "medium"), _planner_payload(expected_n))
         gen = TestGenerator(rag=rag, llm=llm)
 
         task = CreateTestTask(
@@ -183,15 +207,31 @@ class TestFastPath:
 
         assert llm.planner_calls == 1
         assert llm.map_calls == 0
-        assert len(test.questions) == 6
+        assert len(test.questions) == expected_n
         # Весь материал — в промпте: 10 блоков, все с метками.
         used = _labels_in(llm.calls[-1]["user"])
         assert len(used) == 10
 
     @pytest.mark.asyncio
+    async def test_fast_path_size_comes_from_material_volume(self):
+        """Размер fast-пути считает код по страницам материала."""
+        rag = await _rag_with_chunks(10)
+        expected_n = questions_for_pages(_pages_of(10))
+        llm = _FakeLLM(_test_payload(expected_n, "medium"), _planner_payload(expected_n))
+        gen = TestGenerator(rag=rag, llm=llm)
+
+        task = CreateTestTask(
+            task_id="t1", test_id="T1", material_ids=[MATERIAL_ID],
+            title="Quiz", num_questions=None, difficulty="medium",
+        )
+        test = await gen.generate(task)
+        assert len(test.questions) == expected_n
+
+    @pytest.mark.asyncio
     async def test_fast_path_binds_questions_to_chunks(self):
         rag = await _rag_with_chunks(10)
-        llm = _FakeLLM(_test_payload(6, "medium"), _planner_payload(6))
+        expected_n = questions_for_pages(_pages_of(10))
+        llm = _FakeLLM(_test_payload(expected_n, "medium"), _planner_payload(expected_n))
         gen = TestGenerator(rag=rag, llm=llm)
 
         task = CreateTestTask(
@@ -225,7 +265,11 @@ class TestMapReducePath:
 
     @pytest.mark.asyncio
     async def test_size_comes_from_facts(self):
-        """Размер теста — число собранных фактов (21 = 7 пачек × 3 темы)."""
+        """Размер теста — число собранных фактов (21 = 7 пачек × 3 темы).
+
+        По объёму материала код посчитал бы 30 вопросов (50 страниц), но
+        фактов собралось 21 — и добивать их нечем.
+        """
         rag = await _rag_with_chunks(MAX_CONTEXT_CHUNKS + 30)
         llm = _FakeLLM(_test_payload(21, "medium"))
         gen = TestGenerator(rag=rag, llm=llm)
@@ -236,6 +280,25 @@ class TestMapReducePath:
         )
         test = await gen.generate(task)
         assert len(test.questions) == 21
+
+    @pytest.mark.asyncio
+    async def test_size_is_capped_by_material_volume(self):
+        """Размер map-пути = min(правило по объёму, число фактов).
+
+        150 чанков = 50 страниц → правило даёт 30 вопросов, фактов собрано
+        21 → тест из 21 вопроса.
+        """
+        rag = await _rag_with_chunks(MAX_CONTEXT_CHUNKS + 30)
+        rule_n = questions_for_pages(_pages_of(MAX_CONTEXT_CHUNKS + 30))
+        llm = _FakeLLM(_test_payload(21, "medium"))
+        gen = TestGenerator(rag=rag, llm=llm)
+
+        task = CreateTestTask(
+            task_id="t1", test_id="T1", material_ids=[MATERIAL_ID],
+            title="Quiz", num_questions=None, difficulty="medium",
+        )
+        test = await gen.generate(task)
+        assert len(test.questions) == min(rule_n, 21)
 
     @pytest.mark.asyncio
     async def test_context_holds_only_blocks_behind_facts(self):

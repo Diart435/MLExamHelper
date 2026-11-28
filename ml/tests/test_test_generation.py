@@ -4,7 +4,9 @@
   - TestGenerator правильно собирает контекст и парсит ответ LLM
   - микс типов вопросов соответствует сложности (70/30/0, 40/30/30, 10/30/60)
   - количество вопросов укладывается в лимиты заказчика (1..30), а если не
-    задано — его выбирает планировщик
+    задано — его считает КОД по объёму материала (страницы → вопросы)
+  - микс может деградировать ВНИЗ по лестнице open_answer → multi_choice →
+    single_choice (такой тест принимается), но не может вырасти вверх
   - process_create_test правильно валидирует вход и формирует result
   - chat_json retry'ит на битом JSON и валидирует через переданный callable
   - _extract_json_block корректно достаёт JSON из типичных LLM-обёрток
@@ -13,12 +15,14 @@
 from __future__ import annotations
 
 import json
+import math
 import random
 import uuid
 from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
+from loguru import logger
 
 from app.contracts import (
     MAX_QUESTIONS,
@@ -44,7 +48,34 @@ from app.services.test_generator import (
     question_mix,
     spread_types,
 )
-from app.services.vector_store import InMemoryVectorStore
+from app.services.test_size import questions_for_pages
+from app.services.vector_store import InMemoryVectorStore, normalize_chunk_id
+
+
+# Сколько чанков на страницу в фикстурах: примерно столько, сколько даёт
+# нарезка PDF средней плотности. Номера страниц нужны, чтобы код мог посчитать
+# объём материала, а по объёму — размер теста.
+CHUNKS_PER_PAGE = 3
+
+
+def _capture_logs(level: str = "INFO"):
+    """Контекстный менеджер, собирающий записи loguru.
+
+    `caplog` из pytest ловит только stdlib `logging`, а модуль пишет через
+    loguru — поэтому подключаем свой sink и снимаем его по выходе.
+    """
+    from contextlib import contextmanager
+
+    @contextmanager
+    def _ctx():
+        records: list[str] = []
+        sink_id = logger.add(records.append, level=level)
+        try:
+            yield records
+        finally:
+            logger.remove(sink_id)
+
+    return _ctx()
 
 
 # ============================================================================
@@ -416,14 +447,17 @@ def llm_response(
 
 
 def planner_response(num_questions: int) -> str:
-    """Валидный ответ планировщика: N вопросов и N тем."""
-    return json.dumps(
-        {
-            "num_questions": num_questions,
-            "topics": [f"тема {i + 1}" for i in range(num_questions)],
-        },
-        ensure_ascii=False,
-    )
+    """Валидный ответ планировщика: N тем с количеством вопросов на каждую.
+
+    Поля `num_questions` в ответе модели больше нет — размер считает код, и
+    второй источник правды о размере не нужен.
+    """
+    half = num_questions // 2
+    topics = [{"topic": f"тема {i + 1}", "count": 1} for i in range(num_questions)]
+    # Веса пересчитаны на N вопросов: сумма count'ов равна N.
+    topics[0]["count"] = half
+    topics[-1]["count"] = num_questions - half
+    return json.dumps({"topics": topics}, ensure_ascii=False)
 
 
 class _StubEmbeddings:
@@ -449,6 +483,10 @@ def _make_rag_with_chunks(material_ids: list[int], chunks_per_material: int = 3)
 
     Подсовываем явный InMemoryVectorStore через DI — RAGService() по умолчанию
     читает VECTOR_STORE_BACKEND из env и может подсунуть PgVectorStore.
+
+    У чанков проставлены номера страниц (примерно `CHUNKS_PER_PAGE` чанков на
+    страницу): без них объём материала не считается, и размер теста в
+    auto-режиме вывести нельзя.
     """
     store = InMemoryVectorStore()
     rag = RAGService(store=store, embeddings=_StubEmbeddings(), llm=_StubLLM())
@@ -456,8 +494,17 @@ def _make_rag_with_chunks(material_ids: list[int], chunks_per_material: int = 3)
         for i in range(chunks_per_material):
             cid = f"{mid}:{uuid.uuid4().hex[:8]}"
             vec = np.random.rand(8).astype(np.float32)
-            store._chunks[cid] = (f"текст чанка {i} для материала {mid}", vec, str(mid))
+            store._chunks[cid] = (
+                f"текст чанка {i} для материала {mid}", vec, str(mid),
+                i // CHUNKS_PER_PAGE + 1, None, i,
+            )
     return rag
+
+
+def _auto_size(chunks_per_material: int = 3) -> int:
+    """Размер теста в auto-режиме: объём материала → страницы → вопросы."""
+    pages = math.ceil(chunks_per_material / CHUNKS_PER_PAGE)
+    return questions_for_pages(pages)
 
 
 def _make_fake_llm(responses: list[str]) -> LLMClient:
@@ -488,9 +535,30 @@ def _make_fake_llm(responses: list[str]) -> LLMClient:
 
 
 def _chunk_ids(rag: RAGService, mid: int) -> list[str]:
-    """Chunk'ы материала в том же порядке, в каком их отдаёт store."""
+    """Chunk'ы материала в том же порядке, в каком их отдаёт store.
+
+    Store отдаёт чанки по `ordinal` — по порядку документа. Именно в этом
+    порядке генератор расставляет метки `C1, C2, …`, поэтому и здесь нужен
+    тот же порядок, а не сортировка по id.
+    """
     store = rag._store
-    return sorted(cid for cid, (_t, _v, m) in store._chunks.items() if m == str(mid))
+    entries = [
+        (entry[5], cid) for cid, entry in store._chunks.items()
+        if entry[2] == str(mid)
+    ]
+    return [cid for _ordinal, cid in sorted(entries)]
+
+
+def _mix_response(n: int, difficulty: str = "medium") -> str:
+    """Ответ генератора: N вопросов ровно по миксу сложности.
+
+    Микс считается тем же кодом, что и в генераторе, поэтому ответ совпадает
+    с планом и принимается с первой попытки.
+    """
+    counts = question_mix(n, difficulty)
+    return llm_response(
+        counts["single_choice"], counts["multi_choice"], counts["open_answer"],
+    )
 
 
 class TestTestGenerator:
@@ -610,9 +678,13 @@ class TestTestGenerator:
 
     @pytest.mark.asyncio
     async def test_wrong_mix_triggers_regeneration(self):
-        """Первый ответ с неверным миксом → вторая попытка с уточнением."""
+        """Микс ВЫШЕ плана (больше open_answer, чем просили) → вторая попытка.
+
+        Модель навыдумала 8 открытых вопросов вместо 3 — это сбой модели, а
+        не «материал не тянул», поэтому такая попытка не принимается.
+        """
         rag = _make_rag_with_chunks([101])
-        llm = _make_fake_llm([llm_response(10, 0, 0), llm_response(4, 3, 3)])
+        llm = _make_fake_llm([llm_response(0, 2, 8), llm_response(4, 3, 3)])
         gen = TestGenerator(rag=rag, llm=llm)
 
         task = CreateTestTask(
@@ -626,9 +698,9 @@ class TestTestGenerator:
 
     @pytest.mark.asyncio
     async def test_persistent_wrong_mix_raises(self):
-        """Две попытки с неверным миксом → ValueError, а не тихий all-single_choice."""
+        """Две попытки с миксом выше плана → ValueError, а не тихая подмена."""
         rag = _make_rag_with_chunks([101])
-        llm = _make_fake_llm([llm_response(10, 0, 0), llm_response(10, 0, 0)])
+        llm = _make_fake_llm([llm_response(0, 2, 8), llm_response(0, 2, 8)])
         gen = TestGenerator(rag=rag, llm=llm)
 
         task = CreateTestTask(
@@ -655,7 +727,8 @@ class TestTestGenerator:
     async def test_auto_mode_calls_planner_first(self):
         """num_questions не задан → первым идёт планировщик, вторым генератор."""
         rag = _make_rag_with_chunks([101])
-        llm = _make_fake_llm([planner_response(6), llm_response(2, 2, 2)])
+        expected = _auto_size()
+        llm = _make_fake_llm([planner_response(expected), _mix_response(expected)])
         gen = TestGenerator(rag=rag, llm=llm)
 
         task = CreateTestTask(
@@ -663,12 +736,14 @@ class TestTestGenerator:
             num_questions=None, difficulty="medium",
         )
         test = await gen.generate(task)
-        assert len(test.questions) == 6
+        assert len(test.questions) == expected
         assert len(llm.calls) == 2
-        # Первый вызов — планировщик: его схема про num_questions/topics.
+        # Первый вызов — планировщик: его схема про темы.
         planner_schema = llm.calls[0]["schema"]
         assert planner_schema is not None
-        assert "num_questions" in planner_schema["properties"]
+        assert "topics" in planner_schema["properties"]
+        # Размера в схеме планировщика нет — он считается кодом.
+        assert "num_questions" not in planner_schema["properties"]
         # Второй вызов — генератор: у него questions.
         generator_schema = llm.calls[1]["schema"]
         assert generator_schema is not None
@@ -677,7 +752,8 @@ class TestTestGenerator:
     @pytest.mark.asyncio
     async def test_auto_mode_passes_topics_into_prompt(self):
         rag = _make_rag_with_chunks([101])
-        llm = _make_fake_llm([planner_response(3), llm_response(1, 1, 1)])
+        expected = _auto_size()
+        llm = _make_fake_llm([planner_response(expected), _mix_response(expected)])
         gen = TestGenerator(rag=rag, llm=llm)
 
         task = CreateTestTask(
@@ -687,13 +763,16 @@ class TestTestGenerator:
         await gen.generate(task)
         system = llm.calls[1]["system"]
         assert "тема 1" in system
-        assert "тема 3" in system
+        assert f"тема {expected}" in system
 
     @pytest.mark.asyncio
-    async def test_auto_mode_size_comes_from_planner(self):
-        """Число вопросов в тесте = то, что решил планировщик."""
-        rag = _make_rag_with_chunks([101])
-        llm = _make_fake_llm([planner_response(9), llm_response(3, 3, 3)])
+    async def test_auto_mode_size_comes_from_material_volume(self):
+        """Размер в auto-режиме считает КОД по объёму материала.
+
+        3 чанка (1 страница) → 3 вопроса; 9 чанков (3 страницы) → 7.
+        """
+        rag = _make_rag_with_chunks([101], chunks_per_material=3)
+        llm = _make_fake_llm([planner_response(3), _mix_response(3)])
         gen = TestGenerator(rag=rag, llm=llm)
 
         task = CreateTestTask(
@@ -701,7 +780,23 @@ class TestTestGenerator:
             num_questions=None, difficulty="medium",
         )
         test = await gen.generate(task)
-        assert len(test.questions) == 9
+        assert len(test.questions) == 3
+
+    @pytest.mark.asyncio
+    async def test_auto_mode_size_scales_with_material(self):
+        """Больше материала — больше вопросов: размер растёт по объёму."""
+        rag = _make_rag_with_chunks([101], chunks_per_material=9)
+        expected = _auto_size(chunks_per_material=9)
+        llm = _make_fake_llm([planner_response(expected), _mix_response(expected)])
+        gen = TestGenerator(rag=rag, llm=llm)
+
+        task = CreateTestTask(
+            task_id="t1", test_id="T1", material_ids=[101], title="Quiz",
+            num_questions=None, difficulty="medium",
+        )
+        test = await gen.generate(task)
+        assert len(test.questions) == expected
+        assert expected > 3
 
     @pytest.mark.asyncio
     async def test_generator_shuffles_answer_options(self):
@@ -736,6 +831,116 @@ class TestTestGenerator:
         for q in test.questions:
             if q.type_question == "multi_choice":
                 assert {q.options[i] for i in q.correct_indexes()} == {"A", "C"}
+
+
+# ============================================================================
+# Деградация микса: лестница open_answer → multi_choice → single_choice
+# ============================================================================
+
+class TestMixDegradation:
+    """Микс может ДЕГРАДИРОВАТЬ вниз по лестнице, но не расти вверх.
+
+    Если из материала не получается содержательный открытый вопрос, его место
+    занимает закрытый по сути — такой тест принимается, а в лог пишется, чем
+    заменено. Расхождение, которое лестницей НЕ объясняется (модель
+    навыдумала больше open_answer, чем просили) — сбой модели: ещё одна
+    попытка, затем ошибка.
+    """
+
+    @pytest.mark.asyncio
+    async def test_exact_mix_is_accepted(self):
+        """Микс ровно по плану — принимается с первой попытки."""
+        rag = _make_rag_with_chunks([101])
+        llm = _make_fake_llm([llm_response(4, 3, 3)])
+        gen = TestGenerator(rag=rag, llm=llm)
+
+        task = CreateTestTask(
+            task_id="t1", test_id="T1", material_ids=[101], title="Quiz",
+            num_questions=10, difficulty="medium",
+        )
+        test = await gen.generate(task)
+        assert len(test.questions) == 10
+        assert len(llm.calls) == 1
+        assert sum(1 for q in test.questions if q.type_question == "open_answer") == 3
+
+    @pytest.mark.asyncio
+    async def test_mix_lower_than_plan_is_accepted(self):
+        """Микс НИЖЕ плана по лестнице — принимается: тест лучше, чем никакой.
+
+        План medium на 10 вопросов — 4 single / 3 multi / 3 open. Модель
+        вернула 0 open, 5 multi, 5 single: недобор открытых ушёл вниз по
+        лестнице.
+        """
+        rag = _make_rag_with_chunks([101])
+        llm = _make_fake_llm([llm_response(5, 5, 0)])
+        gen = TestGenerator(rag=rag, llm=llm)
+
+        task = CreateTestTask(
+            task_id="t1", test_id="T1", material_ids=[101], title="Quiz",
+            num_questions=10, difficulty="medium",
+        )
+        test = await gen.generate(task)
+
+        assert len(test.questions) == 10
+        assert len(llm.calls) == 1
+        assert sum(1 for q in test.questions if q.type_question == "open_answer") == 0
+        assert sum(1 for q in test.questions if q.type_question == "multi_choice") == 5
+        assert sum(1 for q in test.questions if q.type_question == "single_choice") == 5
+
+    @pytest.mark.asyncio
+    async def test_degradation_is_logged(self):
+        """О деградации пишем в лог — видно, чем заменены открытые вопросы."""
+        rag = _make_rag_with_chunks([101])
+        llm = _make_fake_llm([llm_response(5, 5, 0)])
+        gen = TestGenerator(rag=rag, llm=llm)
+
+        task = CreateTestTask(
+            task_id="t1", test_id="T1", material_ids=[101], title="Quiz",
+            num_questions=10, difficulty="medium",
+        )
+        with _capture_logs("INFO") as records:
+            await gen.generate(task)
+
+        joined = "\n".join(records)
+        assert "микс деградирован" in joined
+        assert "open_answer 3 → 0" in joined
+
+    @pytest.mark.asyncio
+    async def test_mix_above_plan_is_rejected(self):
+        """Микс ВЫШЕ плана — брак: модель навыдумала больше open_answer.
+
+        План medium на 10 вопросов — 3 open. Модель вернула 8 open: такой
+        микс лестницей не объясняется, поэтому вторая попытка, затем ошибка.
+        """
+        rag = _make_rag_with_chunks([101])
+        llm = _make_fake_llm([llm_response(0, 2, 8), llm_response(0, 2, 8)])
+        gen = TestGenerator(rag=rag, llm=llm)
+
+        task = CreateTestTask(
+            task_id="t1", test_id="T1", material_ids=[101], title="Quiz",
+            num_questions=10, difficulty="medium",
+        )
+        with pytest.raises(ValueError, match="question-type mix"):
+            await gen.generate(task)
+
+        assert len(llm.calls) == 2
+        assert "ВНИМАНИЕ" in llm.calls[1]["user"]
+
+    @pytest.mark.asyncio
+    async def test_mix_above_plan_is_retried_then_fixed(self):
+        """Первая попытка с миксом выше плана → вторая с правильным."""
+        rag = _make_rag_with_chunks([101])
+        llm = _make_fake_llm([llm_response(0, 2, 8), llm_response(4, 3, 3)])
+        gen = TestGenerator(rag=rag, llm=llm)
+
+        task = CreateTestTask(
+            task_id="t1", test_id="T1", material_ids=[101], title="Quiz",
+            num_questions=10, difficulty="medium",
+        )
+        test = await gen.generate(task)
+        assert len(test.questions) == 10
+        assert len(llm.calls) == 2
+        assert sum(1 for q in test.questions if q.type_question == "open_answer") == 3
 
 
 # ============================================================================
@@ -815,7 +1020,8 @@ class TestQuestionRenumbering:
     async def test_renumbered_ids_are_published(self):
         """В ответе на backend уходят уже перенумерованные id."""
         rag = _make_rag_with_chunks([101])
-        llm = _make_fake_llm([planner_response(6), llm_response(2, 2, 2)])
+        expected = _auto_size()
+        llm = _make_fake_llm([planner_response(expected), _mix_response(expected)])
         gen = TestGenerator(rag=rag, llm=llm)
 
         result = await process_create_test(
@@ -827,7 +1033,7 @@ class TestQuestionRenumbering:
         )
         assert result["status"] == "ok"
         ids = [q["id"] for q in result["test"]["questions"]]
-        assert ids == [1, 2, 3, 4, 5, 6]
+        assert ids == list(range(1, expected + 1))
 
 
 # ============================================================================
@@ -847,7 +1053,7 @@ class TestSourceChunkBinding:
             num_questions=3, difficulty="easy",
         )
         test = await gen.generate(task)
-        expected = str(uuid.uuid5(uuid.NAMESPACE_URL, _chunk_ids(rag, 101)[1]))
+        expected = normalize_chunk_id(_chunk_ids(rag, 101)[1])
         assert all(q.source_chunk_id == expected for q in test.questions)
 
     @pytest.mark.asyncio
@@ -905,10 +1111,11 @@ class TestProcessCreateTest:
     @pytest.mark.asyncio
     async def test_ok(self):
         rag = _make_rag_with_chunks([101])
-        # Контракт v4.1: числа вопросов в задаче нет — размер выбирает
-        # планировщик, поэтому первым идёт ответ планировщика (10 вопросов),
-        # вторым — генератор (микс medium = 4/3/3).
-        llm = _make_fake_llm([planner_response(10), llm_response(4, 3, 3)])
+        # Контракт v4.1: числа вопросов в задаче нет — размер считает код
+        # по объёму материала, поэтому первым идёт ответ планировщика (темы
+        # на N вопросов), вторым — генератор (микс medium = 2/1/1 на 3).
+        expected = _auto_size()
+        llm = _make_fake_llm([planner_response(expected), _mix_response(expected)])
         gen = TestGenerator(rag=rag, llm=llm)
         task_dict = {
             "task_id": "t1", "test_id": "T1",
@@ -920,16 +1127,17 @@ class TestProcessCreateTest:
         assert result["task_id"] == "t1"
         assert "type" not in result
         assert "test" in result
-        assert len(result["test"]["questions"]) == 10
+        assert len(result["test"]["questions"]) == expected
 
     @pytest.mark.asyncio
     async def test_auto_mode_reports_actual_count(self):
         """ML сам выбрал размер — backend узнаёт фактическое число по массиву вопросов.
 
-        Контракт v4.1: числа вопросов в задаче нет вовсе, размер всегда
-        выбирает планировщик."""
+        Контракт v4.1: числа вопросов в задаче нет вовсе, размер считает
+        код по объёму материала."""
         rag = _make_rag_with_chunks([101])
-        llm = _make_fake_llm([planner_response(6), llm_response(2, 2, 2)])
+        expected = _auto_size()
+        llm = _make_fake_llm([planner_response(expected), _mix_response(expected)])
         gen = TestGenerator(rag=rag, llm=llm)
         task_dict = {
             "task_id": "t1", "test_id": "T1",
@@ -938,7 +1146,7 @@ class TestProcessCreateTest:
         }
         result = await process_create_test(task_dict, rag, generator=gen)
         assert result["status"] == "ok"
-        assert len(result["test"]["questions"]) == 6
+        assert len(result["test"]["questions"]) == expected
 
     @pytest.mark.asyncio
     async def test_invalid_payload_returns_error(self):
@@ -957,17 +1165,19 @@ class TestProcessCreateTest:
             "task_id": "t1", "test_id": "T1",
             "material_ids": [101], "title": "Quiz", "amountQuestions": 31,
         }
-        llm = _make_fake_llm([planner_response(4), llm_response(2, 1, 1)])
+        expected = _auto_size()
+        llm = _make_fake_llm([planner_response(expected), _mix_response(expected)])
         gen = TestGenerator(rag=rag, llm=llm)
         result = await process_create_test(task_dict, rag, generator=gen)
         assert result["status"] == "ok"
-        assert len(result["test"]["questions"]) == 4
+        assert len(result["test"]["questions"]) == expected
 
     @pytest.mark.asyncio
-    async def test_planner_decides_size_without_backend_cap(self):
-        """Размер целиком определяет планировщик: 15 фактов → 15 вопросов."""
-        rag = _make_rag_with_chunks([101])
-        llm = _make_fake_llm([planner_response(15), llm_response(6, 4, 5)])
+    async def test_size_is_derived_from_material_not_backend(self):
+        """Размер целиком определяет объём материала: backend в выборе не участвует."""
+        rag = _make_rag_with_chunks([101], chunks_per_material=9)
+        expected = _auto_size(chunks_per_material=9)
+        llm = _make_fake_llm([planner_response(expected), _mix_response(expected)])
         gen = TestGenerator(rag=rag, llm=llm)
         task_dict = {
             "task_id": "t1", "test_id": "T1",
@@ -975,13 +1185,14 @@ class TestProcessCreateTest:
         }
         result = await process_create_test(task_dict, rag, generator=gen)
         assert result["status"] == "ok"
-        assert len(result["test"]["questions"]) == 15
+        assert len(result["test"]["questions"]) == expected
 
     @pytest.mark.asyncio
-    async def test_planner_schema_has_hard_bounds(self):
-        """Планировщик получает жёсткие границы 1..30 — потолка от backend нет."""
+    async def test_planner_schema_has_no_size_field(self):
+        """В схеме планировщика поля размера нет — размер считает код."""
         rag = _make_rag_with_chunks([101])
-        llm = _make_fake_llm([planner_response(3), llm_response(2, 1, 0)])
+        expected = _auto_size()
+        llm = _make_fake_llm([planner_response(expected), _mix_response(expected)])
         gen = TestGenerator(rag=rag, llm=llm)
         task_dict = {
             "task_id": "t1", "test_id": "T1",
@@ -989,15 +1200,16 @@ class TestProcessCreateTest:
         }
         await process_create_test(task_dict, rag, generator=gen)
         planner_schema = llm.calls[0]["schema"]
-        assert planner_schema["properties"]["num_questions"]["maximum"] == 30
-        assert planner_schema["properties"]["num_questions"]["minimum"] == 1
+        assert "num_questions" not in planner_schema["properties"]
+        assert planner_schema["properties"]["topics"]["maxItems"] == MAX_QUESTIONS
 
     @pytest.mark.asyncio
     async def test_legacy_amount_questions_does_not_reach_planner(self):
         """Поле `amount_questions` в payload'е не влияет на размер:
-        планировщик решает сам."""
-        rag = _make_rag_with_chunks([101])
-        llm = _make_fake_llm([planner_response(15), llm_response(6, 4, 5)])
+        размер считает код по объёму материала."""
+        rag = _make_rag_with_chunks([101], chunks_per_material=9)
+        expected = _auto_size(chunks_per_material=9)
+        llm = _make_fake_llm([planner_response(expected), _mix_response(expected)])
         gen = TestGenerator(rag=rag, llm=llm)
         task_dict = {
             "task_id": "t1", "test_id": "T1",
@@ -1006,9 +1218,9 @@ class TestProcessCreateTest:
         }
         result = await process_create_test(task_dict, rag, generator=gen)
         assert result["status"] == "ok"
-        assert len(result["test"]["questions"]) == 15
+        assert len(result["test"]["questions"]) == expected
         planner_schema = llm.calls[0]["schema"]
-        assert planner_schema["properties"]["num_questions"]["maximum"] == 30
+        assert "num_questions" not in planner_schema["properties"]
 
     @pytest.mark.asyncio
     async def test_explicit_num_questions_skips_planner(self):
@@ -1335,9 +1547,9 @@ class TestServiceGarbageGuard:
         assert "вперемешку" in prompt
 
     def test_requirement_numbering_unchanged(self):
-        """Нумерация существующих правил 1..12 не сдвинулась."""
+        """Нумерация существующих правил 1..14 не сдвинулась."""
         prompt = _system_prompt(10, "medium", spread_types(question_mix(10, "medium")), None)
-        for i in range(1, 14):
+        for i in range(1, 15):
             assert f"\n{i}. " in prompt
 
 
@@ -1475,17 +1687,17 @@ class TestTopicOrderInPrompt:
     @pytest.mark.asyncio
     async def test_topics_are_interleaved_in_prompt(self):
         """Темы из плана попадают в промпт перемешанными, а не блоками."""
-        rag = _make_rag_with_chunks([101])
-        # 4 вопроса планировщику: две темы по 2.
+        rag = _make_rag_with_chunks([101], chunks_per_material=4)
+        # 2 страницы → 5 вопросов по объёму; планировщик отдаёт две темы.
+        expected_n = _auto_size(chunks_per_material=4)
         planner = json.dumps({
-            "num_questions": 4,
             "topics": [
-                {"topic": "тема A", "count": 2},
-                {"topic": "тема B", "count": 2},
+                {"topic": "тема A", "count": expected_n // 2 + expected_n % 2},
+                {"topic": "тема B", "count": expected_n // 2},
             ],
         }, ensure_ascii=False)
-        # Микс medium на 4 вопроса: 2 single_choice, 1 multi_choice, 1 open_answer.
-        llm = _make_fake_llm([planner, llm_response(2, 1, 1)])
+        # Микс medium на 5 вопросов: 2 single_choice, 1 multi_choice, 2 open_answer.
+        llm = _make_fake_llm([planner, _mix_response(expected_n)])
         gen = TestGenerator(rag=rag, llm=llm)
 
         task = CreateTestTask(
@@ -1496,20 +1708,26 @@ class TestTopicOrderInPrompt:
         system = llm.calls[1]["system"]
         # Темы идут вперемешку: рядом с «тема A» стоит «тема B».
         lines = [line for line in system.splitlines() if "тема:" in line]
-        assert len(lines) == 4
+        assert len(lines) == expected_n
         topics_in_order = [line.split("«")[1].split("»")[0] for line in lines]
-        assert sorted(topics_in_order) == ["тема A", "тема A", "тема B", "тема B"]
+        assert sorted(topics_in_order) == sorted(
+            ["тема A"] * (expected_n // 2 + expected_n % 2)
+            + ["тема B"] * (expected_n // 2)
+        )
         assert all(a != b for a, b in zip(topics_in_order, topics_in_order[1:]))
 
     @pytest.mark.asyncio
     async def test_question_types_stay_bound_to_positions(self):
         """Перемешиваются только темы: типы вопросов остаются как дал spread_types."""
-        rag = _make_rag_with_chunks([101])
+        rag = _make_rag_with_chunks([101], chunks_per_material=4)
+        expected_n = _auto_size(chunks_per_material=4)
         planner = json.dumps({
-            "num_questions": 4,
-            "topics": [{"topic": "тема A", "count": 2}, {"topic": "тема B", "count": 2}],
+            "topics": [
+                {"topic": "тема A", "count": expected_n // 2 + expected_n % 2},
+                {"topic": "тема B", "count": expected_n // 2},
+            ],
         }, ensure_ascii=False)
-        llm = _make_fake_llm([planner, llm_response(2, 1, 1)])
+        llm = _make_fake_llm([planner, _mix_response(expected_n)])
         gen = TestGenerator(rag=rag, llm=llm)
 
         task = CreateTestTask(
@@ -1518,7 +1736,7 @@ class TestTopicOrderInPrompt:
         )
         await gen.generate(task)
         system = llm.calls[1]["system"]
-        expected = spread_types(question_mix(4, "medium"))
+        expected = spread_types(question_mix(expected_n, "medium"))
         for i, qtype in enumerate(expected, start=1):
             assert f"{i}. [{qtype}]" in system
 
