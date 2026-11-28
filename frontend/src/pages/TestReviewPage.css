@@ -1,0 +1,123 @@
+/* Дополнение к TestQuestionPage.css: состояния «верно / неверно / частично» */
+
+.tq-page {
+  --tqr-ok: #56BD54;
+  --tqr-ok-bg: #E3F9E2;
+  --tqr-ok-ink: #2E8A2C;
+  --tqr-bad: #E5484D;
+  --tqr-bad-bg: #FFE3E3;
+  --tqr-bad-ink: #B3262B;
+}
+
+/* ---------- чип статуса ---------- */
+
+.tqr-chip-status { margin-left: 8px; }
+.tqr-chip-status--correct { background: var(--tqr-ok-bg); border-color: var(--tqr-ok); color: var(--tqr-ok-ink); }
+.tqr-chip-status--wrong { background: var(--tqr-bad-bg); border-color: var(--tqr-bad); color: var(--tqr-bad-ink); }
+.tqr-chip-status--partial { background: var(--tq-yellow); border-color: var(--tq-yellow-line); color: #7A6A0E; }
+
+/* в разборе тип вопроса уже передан подсказкой, второй отступ не нужен */
+.tqr-chip-status + .tq-chip--type { margin-left: 0; }
+
+/* ---------- варианты ответа (choice) ---------- */
+
+.tqr-options {
+  list-style: none;
+  margin: 24px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.tqr-option {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 12px 18px;
+  border: 2px solid var(--tq-purple);
+  border-radius: 16px;
+  background: #fff;
+  font-size: 16px;
+}
+
+.tqr-option--right,
+.tqr-option--key { background: var(--tqr-ok-bg); border-color: var(--tqr-ok); }
+.tqr-option--wrong { background: var(--tqr-bad-bg); border-color: var(--tqr-bad); }
+.tqr-option--missed { background: #fff; border: 2px dashed var(--tqr-ok); }
+
+.tqr-tag {
+  flex: none;
+  font-size: 12px;
+  color: var(--tqr-ok-ink);
+}
+.tqr-option--wrong .tqr-tag,
+.tqr-answer--wrong .tqr-tag { color: var(--tqr-bad-ink); }
+
+/* ---------- иконки статуса ---------- */
+
+.tqr-icon {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  box-sizing: border-box;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #fff;
+  font-size: 13px;
+  line-height: 1;
+}
+.tqr-icon--ok { background: var(--tqr-ok); }
+.tqr-icon--bad { background: var(--tqr-bad); }
+.tqr-icon--missed { border: 2px dashed var(--tqr-ok); background: transparent; }
+
+/* ---------- короткий ответ ---------- */
+
+.tqr-open { margin-top: 24px; }
+.tqr-open .tq-open-label { margin: 0 0 8px; }
+.tqr-open .tqr-answer + .tq-open-label { margin-top: 16px; }
+
+.tqr-answer {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 14px 18px;
+  border: 2px solid;
+  border-radius: 16px;
+  font-size: 20px;
+}
+.tqr-answer-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.tqr-answer .tqr-tag { font-size: 12px; }
+
+.tqr-answer--right,
+.tqr-answer--key { background: var(--tqr-ok-bg); border-color: var(--tqr-ok); }
+.tqr-answer--wrong { background: var(--tqr-bad-bg); border-color: var(--tqr-bad); }
+.tqr-answer.is-empty .tqr-answer-text { color: var(--tq-grey); }
+
+.tqr-alt { margin: 8px 0 0; font-size: 12px; color: var(--tq-grey); }
+
+/* ---------- пояснение ---------- */
+
+.tqr-explain {
+  margin-top: 20px;
+  padding: 12px 16px;
+  border: 1px solid var(--tq-purple);
+  border-radius: 10px;
+  background: var(--tq-purple-faint);
+  font-size: 13px;
+  line-height: 1.5;
+}
+.tqr-explain p { margin: 0; }
+.tqr-explain .tqr-explain-title { margin-bottom: 4px; font-size: 11px; color: var(--tq-purple-deep); }
+
+/* ---------- навигация: цвета статусов ---------- */
+
+.tq-nav-cell.is-correct { background: var(--tqr-ok-bg); border-color: var(--tqr-ok); }
+.tq-nav-cell.is-wrong { background: var(--tqr-bad-bg); border-color: var(--tqr-bad); }
+.tq-nav-cell.is-partial { background: var(--tq-yellow); border-color: var(--tq-yellow-line); }
+
+.tq-dot--ok { background: var(--tqr-ok-bg); border-color: var(--tqr-ok); }
+.tq-dot--bad { background: var(--tqr-bad-bg); border-color: var(--tqr-bad); }
+.tq-dot--partial { background: var(--tq-yellow); border-color: var(--tq-yellow-line); }

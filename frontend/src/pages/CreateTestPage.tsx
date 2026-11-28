@@ -2,8 +2,9 @@ import { useState, useEffect, useCallback } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import './CreateTestPage.css';
 
-// Импорты API
 import apiClient from '../api/client';
+import { testsApi } from '../api/tests';
+import type { Difficulty } from '../api/tests';
 
 /* ===================== ТИПЫ ===================== */
 
@@ -14,7 +15,6 @@ interface MaterialResponse {
   typeMaterial: string;
   statusMaterial: string;
   sourceUri: string;
-  fileType: string;
   materialSize: number;
   createdAt: string;
 }
@@ -38,10 +38,13 @@ interface MaterialUI {
   selected: boolean;
 }
 
-type QuestionType = 'single_choice' | 'multi_choice' | 'open_answer';
+const DIFFICULTY_OPTIONS: { value: Difficulty; label: string }[] = [
+  { value: 'easy', label: 'Лёгкая' },
+  { value: 'medium', label: 'Средняя' },
+  { value: 'hard', label: 'Сложная' },
+];
 
 /* ===================== API МАТЕРИАЛОВ ===================== */
-
 
 const materialsApi = {
   getByCourse: async (courseId: string, page = 0, size = 50): Promise<MaterialPage> => {
@@ -50,21 +53,18 @@ const materialsApi = {
     params.set('page', String(page));
     params.set('size', String(size));
     params.set('sort', 'createdAt,desc');
-    const res = await apiClient.get<MaterialPage>('/materials', { params }); 
+    const res = await apiClient.get<MaterialPage>('/materials', { params });
     return res.data;
   },
 };
 
+// Бэкенд отдаёт имена enum: StatusMaterial = PROCESSING | READY | ERROR, TypeMaterial = PDF | DOCX
 const mapMaterialToUI = (api: MaterialResponse): MaterialUI => {
   const kindMap: Record<string, MaterialUI['kind']> = {
     PDF: 'PDF', TEXT: 'Текст', LINK: 'Ссылка', DOCUMENT: 'Документ', DOCX: 'Документ',
   };
   const statusMap: Record<string, MaterialUI['status']> = {
-    READY: 'done',        
-    DONE: 'done',
-    PROCESSING: 'progress',
-    QUEUED: 'progress',
-    ERROR: 'error',
+    READY: 'done', DONE: 'done', PROCESSING: 'progress', QUEUED: 'progress', ERROR: 'error',
   };
   return {
     id: api.materialId,
@@ -84,20 +84,11 @@ const CreateTestPage = () => {
   const [materials, setMaterials] = useState<MaterialUI[]>([]);
   const [loadingMat, setLoadingMat] = useState(true);
   const [testTitle, setTestTitle] = useState('');
-  const [customInputs, setCustomInputs] = useState<Record<QuestionType, string>>({
-    single_choice: '',
-    multi_choice: '',
-    open_answer: '',
-  });
-  const [questionCounts, setQuestionCounts] = useState<Record<QuestionType, number | null>>({
-    single_choice: null,
-    multi_choice: null,
-    open_answer: null,
-  });
+  const [difficulty, setDifficulty] = useState<Difficulty>('medium');
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState('');
 
-  // Загрузка материалов курса
+  // Загрузка материалов (название курса берётся в CabinetLayout)
   const fetchData = useCallback(async () => {
     if (!courseId) {
       navigate('/courses');
@@ -118,42 +109,21 @@ const CreateTestPage = () => {
 
   useEffect(() => { fetchData(); }, [fetchData]);
 
-  // Обработчики
   const toggleMaterial = (id: string) => {
-    setMaterials(prev => prev.map(m =>
-      m.id === id ? { ...m, selected: !m.selected } : m
-    ));
-  };
-
-  const selectQuestionCount = (type: QuestionType, count: number) => {
-    setQuestionCounts(prev => ({ ...prev, [type]: count }));
-    setCustomInputs(prev => ({ ...prev, [type]: '' }));
-  };
-
-  const handleCustomInput = (type: QuestionType, value: string) => {
-    const num = parseInt(value);
-    setCustomInputs(prev => ({ ...prev, [type]: value }));
-    setQuestionCounts(prev => ({ ...prev, [type]: isNaN(num) ? null : num }));
+    setMaterials((prev) => prev.map((m) => (m.id === id ? { ...m, selected: !m.selected } : m)));
   };
 
   const handleCreateTest = async () => {
+    if (!courseId) return;
+
     if (!testTitle.trim()) {
       setError('Введите название теста');
       return;
     }
 
-    const selectedMaterials = materials.filter(m => m.selected && m.status === 'done');
+    const selectedMaterials = materials.filter((m) => m.selected && m.status === 'done');
     if (selectedMaterials.length === 0) {
       setError('Выберите хотя бы один обработанный материал');
-      return;
-    }
-
-    const totalQuestions = Object.values(questionCounts).reduce(
-      (sum: number, count) => sum + (count || 0),
-      0
-    );
-    if (totalQuestions === 0) {
-      setError('Укажите количество вопросов хотя бы для одной категории');
       return;
     }
 
@@ -161,17 +131,15 @@ const CreateTestPage = () => {
     setError('');
 
     try {
-      const response = await apiClient.post(`/courses/${courseId}/tests/generate`, { 
+      // Количество и типы вопросов выбирает ML, бэкенд принимает только курс, название, сложность и материалы.
+      // Тест создаётся со статусом CREATING; готовность видна в списке тестов.
+      await testsApi.create({
+        courseId,
         title: testTitle.trim(),
-        mode: 'training',
-        timeLimitMinutes: 30,
-        materialIds: selectedMaterials.map(m => m.id),
-        questionCount: totalQuestions,
-        difficulty: 'medium',
+        difficulty,
+        materialIds: selectedMaterials.map((m) => m.id),
       });
-
-      console.log('Test created:', response.data);
-      navigate('/tests'); 
+      navigate('/tests');
     } catch (err: any) {
       console.error('Failed to create test', err);
       setError(err.response?.data?.message || 'Не удалось создать тест');
@@ -181,22 +149,14 @@ const CreateTestPage = () => {
   };
 
   const handleCancel = () => {
-    navigate('/tests'); 
+    navigate('/tests');
   };
 
-  const questionTypes: { type: QuestionType; label: string }[] = [
-    { type: 'single_choice', label: 'С одним вариантом ответа' },
-    { type: 'multi_choice', label: 'Несколько правильных вариантов ответа' },
-    { type: 'open_answer', label: 'Короткий ответ - ввести слово или число' },
-  ];
-
-  const selectedCount = materials.filter(m => m.selected).length;
-  const doneCount = materials.filter(m => m.status === 'done').length;
+  const selectedCount = materials.filter((m) => m.selected).length;
+  const doneCount = materials.filter((m) => m.status === 'done').length;
 
   return (
     <div className="create-test-page">
-
-      {/* КОНТЕНТ */}
       <div className="create-test-content">
         {/* Левая колонка: Материалы */}
         <div className="materials-column">
@@ -213,7 +173,7 @@ const CreateTestPage = () => {
                 <div className="empty-state">Нет материалов. Сначала загрузите материалы в курсе.</div>
               ) : (
                 <div className="materials-list">
-                  {materials.map(m => (
+                  {materials.map((m) => (
                     <div key={m.id} className="material-row">
                       <label className="material-check">
                         <input
@@ -254,44 +214,32 @@ const CreateTestPage = () => {
               <h3 className="params-title">Новый тест</h3>
 
               <div className="param-field">
-                <label className="param-label">Название теста</label>
+                <label className="param-label" htmlFor="test-title">Название теста</label>
                 <input
+                  id="test-title"
                   type="text"
                   className="param-input"
-                  placeholder='Например, "Транзакты и общие знания о Базах Данных"'
+                  placeholder='Например, "Транзакции и общие знания о Базах Данных"'
                   value={testTitle}
                   onChange={(e) => { setTestTitle(e.target.value); if (error) setError(''); }}
                 />
               </div>
 
-              <div className="questions-section">
-                <h4 className="questions-title">Вопросы</h4>
-
-                {questionTypes.map(({ type, label }) => (
-                  <div key={type} className="question-type-block">
-                    <p className="question-type-label">{label}</p>
-                    <div className="question-buttons">
-                      {[5, 15, 20, 25, 30].map(num => (
-                        <button
-                          key={num}
-                          className={`question-btn ${questionCounts[type] === num ? 'active' : ''}`}
-                          onClick={() => selectQuestionCount(type, num)}
-                        >
-                          {num}
-                        </button>
-                      ))}
-                      <div className="custom-input-wrapper">
-                        <input
-                          type="text"
-                          className="custom-input"
-                          placeholder="Своё число"
-                          value={customInputs[type]}
-                          onChange={(e) => handleCustomInput(type, e.target.value)}
-                        />
-                      </div>
-                    </div>
-                  </div>
-                ))}
+              <div className="param-field">
+                <label className="param-label" htmlFor="test-difficulty">Сложность</label>
+                <select
+                  id="test-difficulty"
+                  className="param-input"
+                  value={difficulty}
+                  onChange={(e) => setDifficulty(e.target.value as Difficulty)}
+                >
+                  {DIFFICULTY_OPTIONS.map((o) => (
+                    <option key={o.value} value={o.value}>{o.label}</option>
+                  ))}
+                </select>
+                <p style={{ margin: '8px 0 0', fontSize: 14, color: '#707071' }}>
+                  Количество и типы вопросов подберёт ИИ по выбранным материалам.
+                </p>
               </div>
 
               {error && <div className="error-message">{error}</div>}

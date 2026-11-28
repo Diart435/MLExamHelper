@@ -16,6 +16,8 @@ import AnalyticsPage from './pages/AnalyticsPage';
 import WelcomePage from './pages/WelcomePage';
 import CreateTestPage from './pages/CreateTestPage';
 import VkCallbackPage from './pages/VkCallbackPage';
+import TestQuestionPage from './pages/TestQuestionPage';
+import TestReviewPage from './pages/TestReviewPage';
 
 const ProtectedRoute = ({ children }: { children: ReactNode }) => {
   const isAuthenticated = useAuthStore((state) => state.isAuthenticated);
@@ -71,6 +73,8 @@ function App() {
           <Route path="/materials" element={<MaterialsPage />} />
           <Route path="/courses/:courseId/materials" element={<MaterialsPage />} />
           <Route path="/tests" element={<TestsPage />} />
+          <Route path="/tests/:testId/take" element={<TestQuestionPage />} />
+          <Route path="/attempts/:attemptId/review" element={<TestReviewPage />} />
           <Route path="/results" element={<ResultsPage />} />
           <Route path="/analytics" element={<AnalyticsPage />} />
           <Route path="/courses/:courseId/tests/create" element={<CreateTestPage />}/>
