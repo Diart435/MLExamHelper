@@ -1,29 +1,31 @@
-import { useState, useMemo, useEffect, type FormEvent } from 'react';
+import { useState, useMemo, useEffect, useCallback, type FormEvent } from 'react';
 import './TestsPage.css';
+import './TestsPageExtra.css';
 import { useNavigate } from 'react-router-dom';
 
-// Импортируем API курсов, чтобы получить реальный список
-import { coursesApi } from '../api/courses'; 
+import { coursesApi } from '../api/courses';
+import { testsApi, type TestListItem } from '../api/tests';
 
-/* ===================== ТИПЫ ===================== */
+/* ===================== ВСПОМОГАТЕЛЬНОЕ ===================== */
 
-type TestStatus = 'done' | 'progress';
-
-interface TestRow {
-  id: string; // Лучше использовать string для UUID
-  name: string;
-  courseId: string;
-  courseName: string;
-  date: string;
-  questions: number;
-  grade: number | string;
-  status: TestStatus;
+interface CourseOption {
+  id: string;
+  title: string;
 }
 
-const MOCK_TESTS: TestRow[] = [
-  { id: 't1', name: 'Тест по всему курсу', courseId: 'c1', courseName: 'Базы данных', date: '28.09', questions: 20, grade: 4, status: 'done' },
-  { id: 't2', name: 'Основы процессов', courseId: 'c2', courseName: 'Операционные системы', date: '21.09', questions: 25, grade: '-', status: 'progress' },
-];
+// Статусы теста на бэкенде: CREATING → CREATED → (PASSED) / ERROR
+const STATUS_VIEW: Record<string, { label: string; className: string }> = {
+  CREATING: { label: 'Создаётся', className: 'status-badge--progress' },
+  CREATED: { label: 'Готов', className: 'status-badge--done' },
+  PASSED: { label: 'Завершён', className: 'status-badge--done' },
+  ERROR: { label: 'Ошибка', className: 'status-badge--error' },
+};
+
+const formatDate = (iso?: string): string => {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? '—' : d.toLocaleDateString('ru-RU', { day: '2-digit', month: '2-digit' });
+};
 
 /* ===================== МОДАЛКА «НОВЫЙ ТЕСТ» ===================== */
 
@@ -31,14 +33,13 @@ interface CreateTestModalProps {
   isOpen: boolean;
   onClose: () => void;
   onCreate: (data: { courseId: string; courseName: string }) => void;
-  courses: { id: string; title: string }[]; // Список курсов из БД
+  courses: CourseOption[];
 }
 
 const CreateTestModal = ({ isOpen, onClose, onCreate, courses }: CreateTestModalProps) => {
   const [selectedCourseId, setSelectedCourseId] = useState('');
   const [error, setError] = useState('');
 
-  // Сбрасываем состояние при открытии/закрытии
   useEffect(() => {
     if (isOpen) {
       setSelectedCourseId('');
@@ -54,8 +55,7 @@ const CreateTestModal = ({ isOpen, onClose, onCreate, courses }: CreateTestModal
       setError('Пожалуйста, выберите курс из списка');
       return;
     }
-    
-    const course = courses.find(c => c.id === selectedCourseId);
+    const course = courses.find((c) => c.id === selectedCourseId);
     if (course) {
       onCreate({ courseId: course.id, courseName: course.title });
     }
@@ -70,7 +70,7 @@ const CreateTestModal = ({ isOpen, onClose, onCreate, courses }: CreateTestModal
         <form onSubmit={handleSubmit} noValidate>
           <div className="modal-field">
             <label className="modal-label">Выберите курс</label>
-            
+
             {courses.length === 0 ? (
               <div className="modal-error" style={{ marginBottom: '10px' }}>
                 У вас пока нет созданных курсов. Сначала создайте курс.
@@ -85,25 +85,17 @@ const CreateTestModal = ({ isOpen, onClose, onCreate, courses }: CreateTestModal
               >
                 <option value="" disabled>— Выберите курс из списка —</option>
                 {courses.map((course) => (
-                  <option key={course.id} value={course.id}>
-                    {course.title}
-                  </option>
+                  <option key={course.id} value={course.id}>{course.title}</option>
                 ))}
               </select>
             )}
-            
+
             {error && <span className="modal-error">{error}</span>}
           </div>
 
           <div className="modal-actions">
-            <button className="modal-btn modal-btn-cancel" type="button" onClick={onClose}>
-              Отмена
-            </button>
-            <button 
-              className="modal-btn modal-btn-create" 
-              type="submit"
-              disabled={courses.length === 0}
-            >
+            <button className="modal-btn modal-btn-cancel" type="button" onClick={onClose}>Отмена</button>
+            <button className="modal-btn modal-btn-create" type="submit" disabled={courses.length === 0}>
               Перейти к созданию
             </button>
           </div>
@@ -116,52 +108,84 @@ const CreateTestModal = ({ isOpen, onClose, onCreate, courses }: CreateTestModal
 /* ===================== ГЛАВНЫЙ КОМПОНЕНТ ===================== */
 
 const TestsPage = () => {
+  const navigate = useNavigate();
+
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCourse, setSelectedCourse] = useState('all');
   const [selectedGrade, setSelectedGrade] = useState('all');
-  const [tests] = useState<TestRow[]>(MOCK_TESTS);
   const [isModalOpen, setIsModalOpen] = useState(false);
-  const navigate = useNavigate();
-  // Состояние для хранения реальных курсов из БД
-  const [availableCourses, setAvailableCourses] = useState<{ id: string; title: string }[]>([]);
 
-  // Загружаем список курсов при монтировании компонента
+  const [courses, setCourses] = useState<CourseOption[] | null>(null); // null — ещё грузятся
+  const [tests, setTests] = useState<TestListItem[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+
+  // 1. Курсы (для модалки и для названий курсов в таблице)
   useEffect(() => {
-    const fetchCoursesForSelect = async () => {
-      try {
-        // Запрашиваем большой размер страницы, чтобы получить все курсы для выпадающего списка
-        const response = await coursesApi.getAll({ page: 0, size: 100 });
-        const coursesList = response.content.map(c => ({ 
-          id: c.courseId, 
-          title: c.title 
-        }));
-        setAvailableCourses(coursesList);
-      } catch (err) {
+    coursesApi
+      .getAll({ page: 0, size: 100 })
+      .then((response) => setCourses(response.content.map((c) => ({ id: c.courseId, title: c.title }))))
+      .catch((err) => {
         console.error('Не удалось загрузить список курсов:', err);
-      }
-    };
-    
-    fetchCoursesForSelect();
+        setCourses([]);
+      });
   }, []);
+
+  // 2. Тесты
+  const loadTests = useCallback(
+    async (silent = false) => {
+      if (courses === null) return;
+      try {
+        setTests(await testsApi.listAll(courses));
+        setError('');
+      } catch (err) {
+        console.error('Не удалось загрузить тесты:', err);
+        if (!silent) setError('Не удалось загрузить тесты');
+      } finally {
+        setLoading(false);
+      }
+    },
+    [courses],
+  );
+
+  useEffect(() => { loadTests(); }, [loadTests]);
+
+  // Пока ML генерирует вопросы, обновляем список каждые 5 секунд
+  const hasCreating = tests.some((t) => t.status === 'CREATING');
+  useEffect(() => {
+    if (!hasCreating) return;
+    const timer = window.setInterval(() => loadTests(true), 5000);
+    return () => window.clearInterval(timer);
+  }, [hasCreating, loadTests]);
+
+  const handleDelete = async (test: TestListItem) => {
+    if (!window.confirm(`Удалить тест «${test.title}»?`)) return;
+    try {
+      await testsApi.remove(test.id);
+      setTests((prev) => prev.filter((t) => t.id !== test.id));
+    } catch (err) {
+      console.error('Не удалось удалить тест:', err);
+      setError('Не удалось удалить тест');
+    }
+  };
+
+  const handleCreateTest = (data: { courseId: string; courseName: string }) => {
+    navigate(`/courses/${data.courseId}/tests/create`);
+  };
 
   const filteredTests = useMemo(() => {
     return tests.filter((test) => {
-      const matchSearch = test.name.toLowerCase().includes(searchQuery.toLowerCase());
+      const matchSearch = test.title.toLowerCase().includes(searchQuery.toLowerCase());
       const matchCourse = selectedCourse === 'all' || test.courseName === selectedCourse;
-      const matchGrade = selectedGrade === 'all' || String(test.grade) === selectedGrade;
+      const matchGrade = selectedGrade === 'all' || String(test.lastGrade ?? '') === selectedGrade;
       return matchSearch && matchCourse && matchGrade;
     });
   }, [tests, searchQuery, selectedCourse, selectedGrade]);
 
-  const handleCreateTest = (data: { courseId: string; courseName: string }) => {
-  navigate(`/courses/${data.courseId}/tests/create`);
-};
-
-  // Получаем уникальные названия курсов для фильтра сверху
-  const uniqueCourses = useMemo(() => {
-    const courses = new Set(tests.map(t => t.courseName));
-    return Array.from(courses);
-  }, [tests]);
+  const uniqueCourses = useMemo(
+    () => Array.from(new Set(tests.map((t) => t.courseName).filter((n): n is string => !!n))),
+    [tests],
+  );
 
   return (
     <div className="tests-page">
@@ -169,7 +193,7 @@ const TestsPage = () => {
       <div className="filters-bar">
         <select className="filter-select" value={selectedCourse} onChange={(e) => setSelectedCourse(e.target.value)}>
           <option value="all">Все курсы</option>
-          {uniqueCourses.map(course => (
+          {uniqueCourses.map((course) => (
             <option key={course} value={course}>{course}</option>
           ))}
         </select>
@@ -207,10 +231,12 @@ const TestsPage = () => {
         </button>
       </div>
 
+      {error && <div className="page-error">{error}</div>}
+
       {/* Таблица тестов с ушком */}
       <div className="tabbed-section">
         <h2 className="panel-title tab-header">Все тесты</h2>
-        
+
         <div className="course-panel tabbed-panel">
           <div className="table-head">
             <div className="col-name">Название</div>
@@ -223,55 +249,64 @@ const TestsPage = () => {
           </div>
 
           <div className="table-body">
-            {filteredTests.length === 0 ? (
+            {loading ? (
+              <div className="empty-state">Загрузка тестов…</div>
+            ) : filteredTests.length === 0 ? (
               <div className="empty-state">Тесты не найдены</div>
             ) : (
-              filteredTests.map((test) => (
-                <div key={test.id} className="table-row">
-                  <div className="col-name font-medium">{test.name}</div>
-                  <div className="col-course">{test.courseName}</div>
-                  <div className="col-date">{test.date}</div>
-                  <div className="col-questions">{test.questions}</div>
-                  
-                  <div className="col-grade">
-                    {test.grade !== '-' ? (
-                      <span className="grade-badge">{test.grade}</span>
-                    ) : (
-                      <span className="grade-badge grade-badge--empty">-</span>
-                    )}
-                  </div>
-                  
-                  <div className="col-status">
-                    {test.status === 'done' ? (
-                      <span className="status-badge status-badge--done">Завершён</span>
-                    ) : (
-                      <span className="status-badge status-badge--progress">В процессе</span>
-                    )}
-                  </div>
+              filteredTests.map((test) => {
+                const view = STATUS_VIEW[test.status] ?? { label: test.status, className: 'status-badge--progress' };
+                const isReady = test.status === 'CREATED' || test.status === 'PASSED';
 
-                  <div className="col-actions">
-                    {test.status === 'done' ? (
-                      <>
-                        <button className="action-btn">Разбор</button>
-                        <button className="action-btn">Удалить</button>
-                      </>
-                    ) : (
-                      <button className="action-btn action-btn--wide">Продолжить</button>
-                    )}
+                return (
+                  <div key={test.id} className="table-row">
+                    <div className="col-name font-medium">{test.title}</div>
+                    <div className="col-course">{test.courseName ?? '—'}</div>
+                    <div className="col-date">{formatDate(test.createdAt)}</div>
+                    <div className="col-questions">{test.questionCount ?? '—'}</div>
+
+                    <div className="col-grade">
+                      {test.lastGrade != null ? (
+                        <span className="grade-badge">{test.lastGrade}</span>
+                      ) : (
+                        <span className="grade-badge grade-badge--empty">-</span>
+                      )}
+                    </div>
+
+                    <div className="col-status">
+                      <span className={`status-badge ${view.className}`}>{view.label}</span>
+                    </div>
+
+                    <div className="col-actions">
+                      {isReady && (
+                        <button className="action-btn" onClick={() => navigate(`/tests/${test.id}/take`)}>
+                          Пройти
+                        </button>
+                      )}
+                      {test.lastAttemptId && (
+                        <button className="action-btn" onClick={() => navigate(`/attempts/${test.lastAttemptId}/review`)}>
+                          Разбор
+                        </button>
+                      )}
+                      {test.status === 'CREATING' ? (
+                        <span className="row-hint">Генерируем вопросы…</span>
+                      ) : (
+                        <button className="action-btn" onClick={() => handleDelete(test)}>Удалить</button>
+                      )}
+                    </div>
                   </div>
-                </div>
-              ))
+                );
+              })
             )}
           </div>
         </div>
       </div>
 
-      {/* Модалка */}
       <CreateTestModal
         isOpen={isModalOpen}
         onClose={() => setIsModalOpen(false)}
         onCreate={handleCreateTest}
-        courses={availableCourses}
+        courses={courses ?? []}
       />
     </div>
   );
