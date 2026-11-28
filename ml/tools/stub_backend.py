@@ -481,14 +481,26 @@ async def _ensure_material_row(material_id: str, title: str, source_uri: str) ->
                VALUES ($1, $2, 'stub-course') ON CONFLICT (course_id) DO NOTHING""",
             STUB_COURSE, STUB_USER,
         )
-        await conn.execute(
-            """INSERT INTO materials
-               (material_id, course_id, type_material, title, source_uri,
-                status_material, material_size)
-               VALUES ($1, $2, 'file', $3, $4, 'processing', 0)
-               ON CONFLICT (material_id) DO NOTHING""",
-            uuid.UUID(material_id), STUB_COURSE, title, source_uri,
-        )
+        # `user_id` в `materials` — NOT NULL на текущей схеме (миграция
+        # backend'а). На старой схеме колонки нет — тогда пишем без неё.
+        if await _has_column(conn, "materials", "user_id"):
+            await conn.execute(
+                """INSERT INTO materials
+                   (material_id, course_id, user_id, type_material, title,
+                    source_uri, status_material, material_size)
+                   VALUES ($1, $2, $3, 'file', $4, $5, 'processing', 0)
+                   ON CONFLICT (material_id) DO NOTHING""",
+                uuid.UUID(material_id), STUB_COURSE, STUB_USER, title, source_uri,
+            )
+        else:
+            await conn.execute(
+                """INSERT INTO materials
+                   (material_id, course_id, type_material, title, source_uri,
+                    status_material, material_size)
+                   VALUES ($1, $2, 'file', $3, $4, 'processing', 0)
+                   ON CONFLICT (material_id) DO NOTHING""",
+                uuid.UUID(material_id), STUB_COURSE, title, source_uri,
+            )
     finally:
         await conn.close()
 
@@ -559,9 +571,10 @@ async def _persist_test(
     миграции, а на старой схеме её нет — тогда вопрос пишется без эталона, и
     grader возьмёт эталон из Redis (или определит его LLM-судьёй).
 
-    Порядок вопроса в БД сейчас не сохраняется: для него нужна колонка
-    `test_questions.question_order` (требование к backend'у). ML это не мешает —
-    при проверке ML сопоставляет вопросы по `question_id` и по нормализованному
+    Порядок вопроса пишем в `test_questions.question_order` (миграция
+    backend'а 006, NOT NULL) — тем же порядковым номером, что у вопроса в
+    ответе ML. На старой схеме колонки нет — тогда вопрос пишется без неё, и
+    ML при проверке сопоставляет вопросы по `question_id` и по нормализованному
     тексту.
     """
     conn = await db_connect(_dsn())
@@ -577,6 +590,7 @@ async def _persist_test(
             uuid.UUID(test_id), STUB_COURSE, title[:255], str(amount_questions), difficulty,
         )
         has_answer_key = await _has_column(conn, "test_questions", "answer_key")
+        has_order = await _has_column(conn, "test_questions", "question_order")
         for index, q in enumerate(test.get("questions", []), start=1):
             chunk_id = q.get("source_chunk_id")
             try:
@@ -585,7 +599,35 @@ async def _persist_test(
                 chunk_uuid = None
             ordinal = q.get("id", index)
             question_id = uuid.uuid5(uuid.UUID(test_id), f"q:{ordinal}")
-            if has_answer_key:
+            if has_order and has_answer_key:
+                # Современная схема (миграция backend'а 006): эталон и порядок
+                # вопроса. Порядковый номер — тот же, что у вопроса в ответе ML,
+                # поэтому он совпадает с порядком вопросов в тесте.
+                await conn.execute(
+                    """INSERT INTO test_questions
+                         (question_id, test_id, type_question, text_question,
+                          options, key_points, answer_key, question_order,
+                          source_chunk_id)
+                       VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7::jsonb, $8,
+                               (SELECT chunk_id FROM material_chunks WHERE chunk_id = $9::uuid))
+                       ON CONFLICT (question_id) DO UPDATE SET
+                         type_question = EXCLUDED.type_question,
+                         text_question = EXCLUDED.text_question,
+                         options = EXCLUDED.options,
+                         key_points = EXCLUDED.key_points,
+                         answer_key = EXCLUDED.answer_key,
+                         question_order = EXCLUDED.question_order,
+                         source_chunk_id = EXCLUDED.source_chunk_id""",
+                    question_id, uuid.UUID(test_id),
+                    q.get("type", "single_choice"),
+                    q.get("text", ""),
+                    q.get("options", []),
+                    q.get("key_points", []),
+                    q.get("answer_key") or {},
+                    ordinal,
+                    chunk_uuid,
+                )
+            elif has_answer_key:
                 await conn.execute(
                     """INSERT INTO test_questions
                          (question_id, test_id, type_question, text_question,

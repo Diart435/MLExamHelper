@@ -509,7 +509,7 @@ class TestTestGenerator:
         assert isinstance(test, Test)
         assert test.title == "Тест по лекции"
         assert len(test.questions) == 5
-        assert test.questions[0].answer_key["correct_index"] == 0
+        assert test.questions[0].options[test.questions[0].answer_key["correct_index"]] == "A"
         assert test.questions[0].answer_key["explanation"] == "потому что A"
         assert test.questions[0].key_points == []
         assert sum(1 for q in test.questions if q.type_question == "single_choice") == 3
@@ -557,8 +557,8 @@ class TestTestGenerator:
         )
         test = await gen.generate(task)
         multi = next(q for q in test.questions if q.type_question == "multi_choice")
-        assert multi.correct_indexes() == [0, 2]
-        assert multi.options == ["A", "B", "C", "D", "E"]
+        assert {multi.options[i] for i in multi.correct_indexes()} == {"A", "C"}
+        assert sorted(multi.options) == ["A", "B", "C", "D", "E"]
 
     @pytest.mark.asyncio
     async def test_open_question_keeps_reference_answer(self):
@@ -702,6 +702,40 @@ class TestTestGenerator:
         )
         test = await gen.generate(task)
         assert len(test.questions) == 9
+
+    @pytest.mark.asyncio
+    async def test_generator_shuffles_answer_options(self):
+        """Правильный вариант разводится по позициям, а сам вариант — тот же.
+
+        Фикстура `llm_response` кладёт правильный ответ в позицию 0 у всех
+        вопросов — как это делает LLM. После генерации перестановка в коде
+        должна убрать этот перекос, не подменив сам правильный вариант.
+
+        Микс `easy` на 8 вопросов — 6 single_choice + 2 multi_choice
+        (генератор проверяет состав вопросов строго), поэтому позиции
+        правильных ответов проверяем у single_choice.
+        """
+        rag = _make_rag_with_chunks([101])
+        llm = _make_fake_llm([llm_response(6, 2)])
+        gen = TestGenerator(rag=rag, llm=llm)
+
+        task = CreateTestTask(
+            task_id="t1", test_id="T1", material_ids=[101], title="Quiz",
+            num_questions=8, difficulty="easy",
+        )
+        test = await gen.generate(task)
+
+        single = [q for q in test.questions if q.type_question == "single_choice"]
+        assert len(single) == 6
+        positions = [q.answer_key["correct_index"] for q in single]
+        assert any(p != 0 for p in positions), "позиции правильных ответов не развелись"
+        # Правильный ВАРИАНТ остался тем же — переставили порядок, а не смысл.
+        for q in single:
+            assert q.options[q.answer_key["correct_index"]] == "A"
+        # У multi_choice правильные варианты тоже остались на месте.
+        for q in test.questions:
+            if q.type_question == "multi_choice":
+                assert {q.options[i] for i in q.correct_indexes()} == {"A", "C"}
 
 
 # ============================================================================
@@ -1301,9 +1335,9 @@ class TestServiceGarbageGuard:
         assert "вперемешку" in prompt
 
     def test_requirement_numbering_unchanged(self):
-        """Нумерация существующих правил 1..11 не сдвинулась."""
+        """Нумерация существующих правил 1..12 не сдвинулась."""
         prompt = _system_prompt(10, "medium", spread_types(question_mix(10, "medium")), None)
-        for i in range(1, 13):
+        for i in range(1, 14):
             assert f"\n{i}. " in prompt
 
 

@@ -56,6 +56,7 @@ from loguru import logger
 
 from app.contracts import MAX_QUESTIONS, CreateTestTask, Test, TestQuestion
 from app.services.llm import LLMClient, payloads_enabled
+from app.services.option_order import shuffle_answer_options
 from app.services.rag import ChunkRef, RAGService
 from app.services.test_facts import Fact, collect_facts
 from app.services.test_planner import plan_test
@@ -302,6 +303,38 @@ def _count_types(questions: list[TestQuestion]) -> dict[str, int]:
     return counts
 
 
+def _correct_positions(
+    questions: list[TestQuestion],
+) -> dict[tuple[str, int], dict[int, int]]:
+    """Распределение позиций правильных ответов по группам вопросов.
+
+    Группа — пара (тип вопроса, число вариантов): считаются они по
+    отдельности, потому что позиции в вопросах с разным числом вариантов —
+    разные пространства (в вопросе с 3 вариантами позиции 3 не существует).
+    Поэтому и в логе они сведены по группам: если свести по типу, сумма по
+    группам с разным числом вариантов выглядит неровной, и читатель решит,
+    что перестановка сломалась.
+
+    Счётчики по группам НЕ равны: перестановка случайная, а не выровненная,
+    поэтому числа скачут. Это ожидаемо — видно лишь, что перекос «правильный
+    ответ всегда первый» ушёл: правильный вариант больше не стоит на одной
+    позиции чаще, чем на остальных. Тексты вопросов в лог не попадают —
+    только индексы и их счётчики.
+    """
+    positions: dict[tuple[str, int], dict[int, int]] = {}
+    for q in questions:
+        if q.type_question == "single_choice":
+            idx = q.answer_key.get("correct_index")
+            if isinstance(idx, int) and not isinstance(idx, bool):
+                bucket = positions.setdefault((q.type_question, len(q.options)), {})
+                bucket[idx] = bucket.get(idx, 0) + 1
+        elif q.type_question == "multi_choice":
+            bucket = positions.setdefault((q.type_question, len(q.options)), {})
+            for idx in q.correct_indexes():
+                bucket[idx] = bucket.get(idx, 0) + 1
+    return positions
+
+
 def _plan_lines(
     types: list[str],
     topics: list[str] | None,
@@ -474,6 +507,9 @@ reference_answer — полный эталон.
 12. Порядок вопросов в ответе — ровно как в плане. Темы в плане идут вперемешку, чтобы
     вопросы по одной теме не стояли рядом: тему вопроса не меняй, но и не собирай
     однотипные вопросы в кучу.
+13. Правильный вариант не привязывай к позиции — он должен выглядеть так же, как \
+остальные. В answer_key.explanation не называй вариант буквой или номером \
+(«вариант Б», «третий вариант»): объясняй смысл ответа.
 
 === ФОРМАТ ОТВЕТА ===
 {json.dumps(example, ensure_ascii=False, indent=2)}
@@ -673,9 +709,15 @@ def _trim_facts(facts: list[Fact], limit: int) -> list[Fact]:
 
 class TestGenerator:
     __test__ = False  # не pytest-класс
-    def __init__(self, rag: RAGService | None = None, llm: LLMClient | None = None) -> None:
+    def __init__(
+        self,
+        rag: RAGService | None = None,
+        llm: LLMClient | None = None,
+        rng: random.Random | None = None,
+    ) -> None:
         self.rag = rag or RAGService()
         self.llm = llm or LLMClient()
+        self.rng = rng or random.Random()
 
     # ---- сбор контекста --------------------------------------------------
 
@@ -849,6 +891,19 @@ class TestGenerator:
                 # ответила вне enum'а) даёт NULL — вопрос без привязки лучше,
                 # чем привязка к чужому чанку.
                 q.source_chunk_id = ref_to_chunk.get(q.source_chunk_ref or "")
+
+            # Переставляем варианты ответа: LLM ставит правильный вариант на
+            # одну и ту же позицию (обычно в первую), и тест можно завалить,
+            # не читая материал. Перестановку делает код, а не промпт: правило
+            # в промпте модель нарушает один раз — и весь тест снова
+            # угадывается. Варианты и `answer_key` перемещаются вместе, так
+            # что эталон остаётся самодостаточным.
+            shuffle_answer_options(test.questions, rng=self.rng)
+            logger.info(
+                "TestGenerator: позиции правильных ответов "
+                "(тип, число вариантов → счётчики позиций): {}",
+                _correct_positions(test.questions),
+            )
 
             # Разобранный JSON вопросов — целиком, на каждой попытке: так видно
             # сами вопросы и то, почему пошла вторая попытка (неверный микс).
