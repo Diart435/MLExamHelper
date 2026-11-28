@@ -1,0 +1,22 @@
+/* Дополнение к TestsPage.css: статус «Ошибка», подсказки и баннер ошибки */
+
+.status-badge--error {
+  background: #FFE3E3;
+  border: 1px solid #E5484D;
+  color: #B3262B;
+}
+
+.row-hint {
+  font-size: 14px;
+  color: #707071;
+}
+
+.page-error {
+  margin: 0 0 16px;
+  padding: 10px 16px;
+  border: 2px solid #E5484D;
+  border-radius: 12px;
+  background: #FFE3E3;
+  color: #B3262B;
+  font-size: 15px;
+}
