@@ -11,7 +11,7 @@ def test_settings_loads_all_defaults(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     s = Settings()
     assert s.openrouter_api_key == "test-key"
-    assert s.llm_model == "minimax/minimax-m3:free"
+    assert s.llm_model == "deepseek/deepseek-v4.1-flash-1017"
     assert s.embed_model == "openai/text-embedding-3-small"
     assert s.redis_url == "redis://localhost:6379/0"
     assert s.consumer_group == "ml-workers"

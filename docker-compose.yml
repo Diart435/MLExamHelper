@@ -154,7 +154,9 @@ services:
       MINIO_SECURE: "false"
 
       OPENROUTER_API_KEY: ${OPENROUTER_API_KEY}
-      LLM_MODEL: ${LLM_MODEL:-minimax/minimax-m3:free}
+      # Модель по умолчанию обязана быть рабочим id RouterAI: моделей с
+      # суффиксом ":free" у провайдера нет (такой id отдаёт HTTP 400).
+      LLM_MODEL: ${LLM_MODEL:-deepseek/deepseek-v4.1-flash-1017}
       # Отдельная модель для LLM-судьи (оценка открытых ответов). У gemma
       # нет reasoning-канала, поэтому её ответ всегда влезает в маленький
       # бюджет max_tokens, который судье достаётся.

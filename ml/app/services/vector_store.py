@@ -41,12 +41,23 @@ class Hit:
     chunk_id: str
     text: str
     score: float
+    # Структура документа. `page_number` — номер страницы в исходном файле
+    # (None, если формат без страниц), `heading` — заголовок раздела, под
+    # которым лежит чанк, `ordinal` — порядковый номер чанка в документе.
+    # Поля необязательные, чтобы старый код не сломался.
+    page_number: int | None = None
+    heading: str | None = None
+    ordinal: int = 0
 
 
 class VectorStore(Protocol):
     """Контракт, который использует RAGService. Реализуют оба backend'а."""
 
-    async def add(self, chunk_id: str, text: str, vector: np.ndarray, material_id: str) -> None: ...
+    async def add(
+        self, chunk_id: str, text: str, vector: np.ndarray, material_id: str,
+        *, page_number: int | None = None, heading: str | None = None,
+        ordinal: int = 0,
+    ) -> None: ...
     async def search(
         self, query_vector: np.ndarray, top_k: int = 4,
         material_id: str | None = None,
@@ -54,6 +65,7 @@ class VectorStore(Protocol):
     async def get_chunks(
         self, material_id: str, limit: int | None = None,
     ) -> list[Hit]: ...
+    async def get_chunk_count(self, material_id: str) -> int: ...
     async def has_material(self, material_id: str) -> bool: ...
     async def materials_indexed(self) -> set[str]: ...
     def __len__(self) -> int: ...
@@ -75,52 +87,94 @@ class InMemoryVectorStore:
     """
 
     def __init__(self) -> None:
-        # chunk_id -> (text, vector, material_id)
-        self._chunks: dict[str, tuple[str, np.ndarray, str]] = {}
+        # chunk_id -> (text, vector, material_id, page_number, heading, ordinal)
+        self._chunks: dict[str, tuple[str, np.ndarray, str, int | None, str | None, int]] = {}
 
-    async def add(self, chunk_id: str, text: str, vector: np.ndarray, material_id: str) -> None:
-        self._chunks[chunk_id] = (text, vector, material_id)
+    async def add(
+        self, chunk_id: str, text: str, vector: np.ndarray, material_id: str,
+        *, page_number: int | None = None, heading: str | None = None,
+        ordinal: int = 0,
+    ) -> None:
+        self._chunks[chunk_id] = (text, vector, material_id, page_number, heading, ordinal)
+
+    def _entry(self, chunk_id: str) -> tuple[str, np.ndarray, str, int | None, str | None, int]:
+        """Развернуть запись чанка, терпимо к старому формату.
+
+        Раньше запись была тройкой (text, vector, material_id). Тесты и
+        внешний код могут класть в `_chunks` напрямую — не пусть это падает
+        с «not enough values to unpack».
+        """
+        raw = self._chunks[chunk_id]
+        if len(raw) == 3:
+            text, vec, mid = raw
+            return (text, vec, mid, None, None, 0)
+        return raw
 
     def __len__(self) -> int:
         return len(self._chunks)
 
     async def materials_indexed(self) -> set[str]:
-        return {m for (_t, _v, m) in self._chunks.values()}
+        return {m for m in self._materials()}
+
+    def _materials(self) -> list[str]:
+        return [self._entry(cid)[2] for cid in self._chunks]
 
     async def has_material(self, material_id: str) -> bool:
-        return any(m == material_id for (_t, _v, m) in self._chunks.values())
+        return any(m == material_id for m in self._materials())
 
     async def search(self, query_vector: np.ndarray, top_k: int = 4, material_id: str | None = None) -> list[Hit]:
-        items = [
-            (cid, txt, vec)
-            for cid, (txt, vec, mid) in self._chunks.items()
-            if material_id is None or mid == material_id
-        ]
+        items = []
+        for cid in self._chunks:
+            txt, vec, mid, page, head, ordn = self._entry(cid)
+            if material_id is None or mid == material_id:
+                items.append((cid, txt, vec, page, head, ordn))
         if not items:
             return []
-        scores = [_cosine_similarity(query_vector, vec) for (_c, _t, vec) in items]
+        scores = [_cosine_similarity(query_vector, vec) for (_c, _t, vec, _p, _h, _o) in items]
         order = np.argsort(scores)[::-1][:top_k]
         return [
-            Hit(chunk_id=items[i][0], text=items[i][1], score=float(scores[i]))
+            Hit(
+                chunk_id=items[i][0], text=items[i][1], score=float(scores[i]),
+                page_number=items[i][3], heading=items[i][4], ordinal=items[i][5],
+            )
             for i in order
         ]
 
     async def get_chunks(self, material_id: str, limit: int | None = None) -> list[Hit]:
-        """Вернуть чанки материала в порядке chunk_id (≈ в порядке появления в тексте).
+        """Вернуть чанки материала **в порядке документа** (по `ordinal`).
+
+        Раньше сортировка была по `chunk_id`, а chunk_id — это UUID5 от строки
+        «<material_id>:<случайный hex>»: такой tie-break сортирует по хэшу, а
+        не по документу. Теперь порядок задаёт `ordinal` — сквозной номер
+        чанка в материале.
 
         Для test generation не нужен similarity-based retrieval — нужно скормить
         модели как можно больше исходного материала. Score ставим 0.0
         (не similarity).
         """
-        items = [
-            (cid, txt, mid)
-            for cid, (txt, _vec, mid) in self._chunks.items()
-            if mid == material_id
-        ]
-        items.sort(key=lambda x: x[0])
+        items = []
+        for cid in self._chunks:
+            txt, _vec, mid, page, head, ordn = self._entry(cid)
+            if mid == material_id:
+                items.append((cid, txt, page, head, ordn))
+        # Порядок — по `ordinal` (номер чанка в документе). При равном
+        # `ordinal` (записи, положиленные напрямую в `_chunks`, без
+        # ordinal) детерминированный tie-break по chunk_id.
+        items.sort(key=lambda x: (x[4], x[0]))
         if limit is not None:
             items = items[:limit]
-        return [Hit(chunk_id=cid, text=txt, score=0.0) for cid, txt, _mid in items]
+        return [
+            Hit(
+                chunk_id=cid, text=txt, score=0.0,
+                page_number=page, heading=head, ordinal=ordn,
+            )
+            for cid, txt, page, head, ordn in items
+        ]
+
+    async def get_chunk_count(self, material_id: str) -> int:
+        """Сколько чанков у материала — нужно, чтобы решить, влезает ли он
+        в контекст целиком."""
+        return sum(1 for m in self._materials() if m == material_id)
 
 
 # ============================================================================
@@ -176,18 +230,40 @@ class PgVectorStore:
 
     # ---- запись ---------------------------------------------------------
 
-    async def add(self, chunk_id: str, text: str, vector: np.ndarray, material_id: str) -> None:
+    async def add(
+        self, chunk_id: str, text: str, vector: np.ndarray, material_id: str,
+        *, page_number: int | None = None, heading: str | None = None,
+        ordinal: int = 0,
+    ) -> None:
+        """Записать чанк в `material_chunks`.
+
+        `created_at` задаётся явно: `now() + (ordinal * 1 мс)`. Колонка уже
+        есть (`NOT NULL DEFAULT CURRENT_TIMESTAMP`), а явное значение
+        перекрывает дефолт — так порядок документа сохраняется в БД без
+        миграции. Иначе все чанки одного батча получили бы одинаковый
+        `created_at`, и порядок определялся бы случайным `chunk_id`.
+        """
         await self.connect()
         emb = _to_pg_vector(vector)
+        # Колонка `heading` — VARCHAR(255): длинный заголовок уронил бы всю
+        # запись («value too long for type character varying(255)»).
+        head = heading[:255] if heading else None
         async with self._pool.acquire() as conn:
             await conn.execute(
                 """
-                INSERT INTO material_chunks (chunk_id, material_id, text_chunk, embedding)
-                VALUES ($1, $2, $3, $4::vector)
+                INSERT INTO material_chunks
+                    (chunk_id, material_id, text_chunk, embedding,
+                     page_number, heading, created_at)
+                VALUES ($1, $2, $3, $4::vector, $5, $6,
+                        now() + ($7::int * interval '1 millisecond'))
                 ON CONFLICT (chunk_id) DO UPDATE
-                  SET text_chunk = EXCLUDED.text_chunk, embedding = EXCLUDED.embedding
+                  SET text_chunk = EXCLUDED.text_chunk,
+                      embedding = EXCLUDED.embedding,
+                      page_number = EXCLUDED.page_number,
+                      heading = EXCLUDED.heading
                 """,
                 _uuid5(chunk_id), _as_uuid(material_id), text, emb,
+                page_number, head, int(ordinal),
             )
 
     # ---- чтение ---------------------------------------------------------
@@ -218,7 +294,7 @@ class PgVectorStore:
         # pgvector возвращает distance (cosine distance ∈ [0, 2]); нашему
         # контракту нужна similarity ∈ [-1, 1], конвертируем как 1 - distance.
         sql = """
-            SELECT chunk_id, text_chunk,
+            SELECT chunk_id, text_chunk, page_number, heading,
                    (1 - (embedding <=> $1::vector)) AS score
             FROM material_chunks
             WHERE material_id::text = $2
@@ -228,22 +304,26 @@ class PgVectorStore:
         async with self._pool.acquire() as conn:
             rows = await conn.fetch(sql, emb, material_id, top_k)
         return [
-            Hit(chunk_id=str(r["chunk_id"]), text=r["text_chunk"], score=float(r["score"]))
+            Hit(
+                chunk_id=str(r["chunk_id"]), text=r["text_chunk"], score=float(r["score"]),
+                page_number=r["page_number"], heading=r["heading"],
+            )
             for r in rows
         ]
 
     async def get_chunks(
         self, material_id: str, limit: int | None = None,
     ) -> list[Hit]:
-        """Чанки материала в порядке добавления. Для test generation.
+        """Чанки материала в порядке документа. Для test generation.
 
-        Порядок — по created_at (колонка есть в `material_chunks`), внутри
-        одного батча created_at совпадает, поэтому добавляем chunk_id как
+        Порядок — по `created_at` (в него пишется `now() + ordinal мс`, то
+        есть порядок документа), внутри одного батча `chunk_id` как
         вторичный ключ: детерминированный порядок вместо произвольного.
+        `ordinal` проставляется по индексу в выдаче (с 0).
         """
         await self.connect()
         sql = (
-            "SELECT chunk_id, text_chunk FROM material_chunks "
+            "SELECT chunk_id, text_chunk, page_number, heading FROM material_chunks "
             "WHERE material_id::text = $1 ORDER BY created_at, chunk_id"
         )
         args: list = [material_id]
@@ -253,9 +333,22 @@ class PgVectorStore:
         async with self._pool.acquire() as conn:
             rows = await conn.fetch(sql, *args)
         return [
-            Hit(chunk_id=str(r["chunk_id"]), text=r["text_chunk"], score=0.0)
-            for r in rows
+            Hit(
+                chunk_id=str(r["chunk_id"]), text=r["text_chunk"], score=0.0,
+                page_number=r["page_number"], heading=r["heading"], ordinal=i,
+            )
+            for i, r in enumerate(rows)
         ]
+
+    async def get_chunk_count(self, material_id: str) -> int:
+        """Сколько чанков у материала."""
+        await self.connect()
+        async with self._pool.acquire() as conn:
+            n = await conn.fetchval(
+                "SELECT COUNT(*) FROM material_chunks WHERE material_id::text = $1",
+                material_id,
+            )
+        return int(n or 0)
 
     async def __len__(self) -> int:
         await self.connect()

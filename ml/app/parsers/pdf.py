@@ -7,10 +7,16 @@ from pypdf import PdfReader
 
 from app.core.config import Settings, get_settings
 from app.core.minio_client import get_minio
+from app.services.chunker import PAGE_BREAK
 
 
 def _read_pages(data: bytes, source: str) -> str:
-    """Internal: parse PDF bytes into text. Logs a warning per empty page."""
+    """Internal: parse PDF bytes into text. Logs a warning per empty page.
+
+    Между страницами ставится маркер `PAGE_BREAK` (`\\f`): без него страницы
+    склеиваются в один поток, и при индексации невозможно понять, на какой
+    странице лежит чанк. Текст самих страниц при этом не меняется.
+    """
     reader = PdfReader(io.BytesIO(data))
     parts: list[str] = []
     for i, page in enumerate(reader.pages):
@@ -19,7 +25,7 @@ def _read_pages(data: bytes, source: str) -> str:
             parts.append(text)
         else:
             logger.warning(f"Page {i} extracted empty text from {source}")
-    return "\n\n".join(parts)
+    return f"\n{PAGE_BREAK}\n".join(parts)
 
 
 def extract_text(pdf_path: str | Path) -> str:

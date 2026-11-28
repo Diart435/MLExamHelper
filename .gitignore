@@ -23,6 +23,11 @@ tests/.pytest_cache/
 .pytest_cache/
 tests/.env.qa
 
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
 
 *.class
 *.jar
@@ -67,3 +72,14 @@ coverage/
 jacoco/
 
 .wslconfig
+
+.claude/
+.playwright-mcp/
+CLAUDE.md
+AGENTS.md
+.mcp.json
+
+.postman/
+postman/
+
+docs/

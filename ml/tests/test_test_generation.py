@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import json
+import random
 import uuid
 from unittest.mock import MagicMock
 
@@ -32,11 +33,14 @@ from app.handlers.rag import process_create_test
 from app.services.llm import LLMClient, _extract_json_block
 from app.services.rag import RAGService
 from app.services.test_generator import (
+    MAX_OPTIONS,
     MIX_SHARES,
     QUESTION_TYPE_ORDER,
     TestGenerator,
+    _DIFFICULTY_TEXT,
     _question_schema,
     _system_prompt,
+    interleave_topics,
     question_mix,
     spread_types,
 )
@@ -366,8 +370,15 @@ class TestCreateTestTaskLimits:
 # TestGenerator — с мок-LLM
 # ============================================================================
 
-def llm_response(single: int, multi: int = 0, open_: int = 0, chunk_ref: str = "C1") -> str:
-    """Валидный ответ LLM с нужным количеством вопросов каждого типа."""
+def llm_response(
+    single: int, multi: int = 0, open_: int = 0, chunk_ref: str = "C1",
+    multi_options: int = 5,
+) -> str:
+    """Валидный ответ LLM с нужным количеством вопросов каждого типа.
+
+    `multi_options` — сколько вариантов у multi_choice: по умолчанию 5
+    (потолок `MAX_OPTIONS`), но тест лимита вариантов подставляет 6.
+    """
     questions: list[dict] = []
     qid = 1
     for _ in range(single):
@@ -382,7 +393,8 @@ def llm_response(single: int, multi: int = 0, open_: int = 0, chunk_ref: str = "
     for _ in range(multi):
         questions.append({
             "id": qid, "type_question": "multi_choice",
-            "options": ["A", "B", "C", "D", "E", "F"], "text": f"Вопрос {qid}?",
+            "options": [chr(ord("A") + i) for i in range(multi_options)],
+            "text": f"Вопрос {qid}?",
             "answer_key": {"correct_indexes": [0, 2], "explanation": "потому что A и C"},
             "key_points": [],
             "source_chunk_ref": chunk_ref,
@@ -546,7 +558,7 @@ class TestTestGenerator:
         test = await gen.generate(task)
         multi = next(q for q in test.questions if q.type_question == "multi_choice")
         assert multi.correct_indexes() == [0, 2]
-        assert multi.options == ["A", "B", "C", "D", "E", "F"]
+        assert multi.options == ["A", "B", "C", "D", "E"]
 
     @pytest.mark.asyncio
     async def test_open_question_keeps_reference_answer(self):
@@ -726,7 +738,7 @@ class TestQuestionRenumbering:
             else:
                 questions.append({
                     "id": qid, "type_question": "multi_choice",
-                    "options": ["A", "B", "C", "D", "E", "F"], "text": text,
+                    "options": ["A", "B", "C", "D", "E"], "text": text,
                     "answer_key": {"correct_indexes": [0, 2], "explanation": "A и C"},
                     "key_points": [], "source_chunk_ref": "C1",
                 })
@@ -1240,3 +1252,343 @@ class TestTestQuestionNormalisation:
                 "answer_key": {"correct_index": 0},
                 "key_points": [],
             })
+
+
+# ============================================================================
+# Промт-гард: служебный мусор не материал
+# ============================================================================
+
+class TestServiceGarbageGuard:
+    """Материалы — PDF-лекции из LMS: шапка приказа, разделители, оглавление.
+
+    Без явного запрета модель спрашивает «в каком ведомстве выдан документ».
+    """
+
+    def test_prompt_has_service_garbage_block(self):
+        prompt = _system_prompt(10, "medium", spread_types(question_mix(10, "medium")), None)
+        assert "ЧТО НЕ ЯВЛЯЕТСЯ МАТЕРИАЛОМ" in prompt
+
+    def test_prompt_mentions_row_marker(self):
+        """Служебная пометка «(1 row)» названа прямо — модель её узнаёт."""
+        prompt = _system_prompt(10, "medium", spread_types(question_mix(10, "medium")), None)
+        assert "(1 row)" in prompt
+
+    def test_prompt_forbids_questions_about_service_text(self):
+        prompt = _system_prompt(10, "medium", spread_types(question_mix(10, "medium")), None)
+        assert "Не задавай вопросов про служебный текст" in prompt
+        assert "в каком ведомстве выдан документ" in prompt
+
+    def test_prompt_forbids_taking_facts_from_service_block(self):
+        prompt = _system_prompt(10, "medium", spread_types(question_mix(10, "medium")), None)
+        assert "Не бери из служебного блока НИ ОДНОГО факта" in prompt
+
+    def test_prompt_lists_service_noise_examples(self):
+        prompt = _system_prompt(10, "medium", spread_types(question_mix(10, "medium")), None)
+        assert "МИНИСТЕРСТВО" in prompt
+        assert "номера страниц" in prompt
+        assert "точечными лидерами" in prompt
+
+    def test_guard_block_sits_before_requirements(self):
+        """Блок идёт между «СЛОЖНОСТЬ» и «ТРЕБОВАНИЯ К КАЖДОМУ ВОПРОСУ»."""
+        prompt = _system_prompt(10, "medium", spread_types(question_mix(10, "medium")), None)
+        assert prompt.index("=== СЛОЖНОСТЬ") < prompt.index("=== ЧТО НЕ ЯВЛЯЕТСЯ МАТЕРИАЛОМ")
+        assert prompt.index("=== ЧТО НЕ ЯВЛЯЕТСЯ МАТЕРИАЛОМ") < prompt.index("=== ТРЕБОВАНИЯ К КАЖДОМУ ВОПРОСУ")
+
+    def test_prompt_has_ordering_requirement(self):
+        """Пункт 12: порядок вопросов — как в плане, темы вперемешку."""
+        prompt = _system_prompt(10, "medium", spread_types(question_mix(10, "medium")), None)
+        assert "12. Порядок вопросов в ответе — ровно как в плане" in prompt
+        assert "вперемешку" in prompt
+
+    def test_requirement_numbering_unchanged(self):
+        """Нумерация существующих правил 1..11 не сдвинулась."""
+        prompt = _system_prompt(10, "medium", spread_types(question_mix(10, "medium")), None)
+        for i in range(1, 13):
+            assert f"\n{i}. " in prompt
+
+
+# ============================================================================
+# Уровни сложности по таксономии Блума
+# ============================================================================
+
+class TestBloomDifficulty:
+    """Сложность привязана к таксономии Блума: глубина, а не тип вопроса."""
+
+    def test_all_three_levels_present(self):
+        assert set(_DIFFICULTY_TEXT) == {"easy", "medium", "hard"}
+
+    def test_easy_is_remembering_level(self):
+        text = _DIFFICULTY_TEXT["easy"]
+        assert "Блум" in text
+        assert "запомнить" in text
+        assert "remembering" in text
+
+    def test_medium_is_understanding_applying_level(self):
+        text = _DIFFICULTY_TEXT["medium"]
+        assert "Блум" in text
+        assert "понять и применить" in text
+        assert "understanding" in text
+        assert "applying" in text
+
+    def test_hard_is_analyzing_evaluating_level(self):
+        text = _DIFFICULTY_TEXT["hard"]
+        assert "Блум" in text
+        assert "проанализировать и оценить" in text
+        assert "analyzing" in text
+        assert "evaluating" in text
+
+    def test_easy_keeps_old_meaning(self):
+        """Старый смысл сохранён: термин/определение/формула + короткий ответ."""
+        text = _DIFFICULTY_TEXT["easy"]
+        assert "термин" in text
+        assert "определение" in text
+        assert "формула" in text
+        assert "коротким ответом" in text
+
+    def test_medium_keeps_old_meaning(self):
+        text = _DIFFICULTY_TEXT["medium"]
+        assert "применить" in text
+        assert "сравнить" in text
+        assert "пример" in text
+        assert "два шага" in text
+
+    def test_hard_keeps_old_meaning(self):
+        text = _DIFFICULTY_TEXT["hard"]
+        assert "нестандартный пример" in text
+        assert "следствие" in text
+        assert "противоречие" in text
+        assert "две темы" in text
+
+    def test_difficulty_text_goes_into_prompt(self):
+        for level in ("easy", "medium", "hard"):
+            prompt = _system_prompt(10, level, spread_types(question_mix(10, level)), None)
+            assert _DIFFICULTY_TEXT[level] in prompt
+
+
+# ============================================================================
+# Перемешивание тем
+# ============================================================================
+
+class TestInterleaveTopics:
+    """Темы перемешаны: вопросы по одной теме не стоят рядом."""
+
+    def test_adjacent_topics_differ(self):
+        topics = ["Сортировка"] * 4 + ["Стек"] * 3 + ["Хеш"] * 3
+        out = interleave_topics(topics, random.Random(1))
+        assert all(a != b for a, b in zip(out, out[1:]))
+
+    def test_length_and_multiset_preserved(self):
+        topics = ["А"] * 4 + ["Б"] * 3 + ["В"] * 3
+        out = interleave_topics(topics, random.Random(2))
+        assert len(out) == len(topics)
+        assert sorted(out) == sorted(topics)
+
+    def test_fixed_seed_is_reproducible(self):
+        topics = ["А"] * 4 + ["Б"] * 3 + ["В"] * 3
+        first = interleave_topics(topics, random.Random(42))
+        second = interleave_topics(topics, random.Random(42))
+        assert first == second
+
+    def test_different_runs_give_different_permutations(self):
+        """Заказчик: повторный тест по тому же материалу — другой."""
+        topics = ["А"] * 4 + ["Б"] * 3 + ["В"] * 3
+        variants = {
+            tuple(interleave_topics(topics)) for _ in range(30)
+        }
+        assert len(variants) > 1
+
+    def test_empty_list_does_not_fail(self):
+        assert interleave_topics([]) == []
+
+    def test_single_topic_does_not_fail(self):
+        assert interleave_topics(["А"]) == ["А"]
+
+    def test_single_repeated_topic_does_not_fail(self):
+        out = interleave_topics(["А"] * 5)
+        assert out == ["А"] * 5
+
+    def test_two_topics_alternate(self):
+        out = interleave_topics(["А", "А", "Б", "Б"], random.Random(7))
+        assert all(a != b for a, b in zip(out, out[1:]))
+
+    def test_planner_topic_groups_are_interleaved(self):
+        """Темы групп (3-4 вопроса на тему) после перемешивания не идут блоком."""
+        topics = ["Т1"] * 4 + ["Т2"] * 4 + ["Т3"] * 3 + ["Т4"] * 3
+        out = interleave_topics(topics, random.Random(11))
+        # Ни одна тема не занимает 3 позиции подряд.
+        for topic in set(out):
+            run = 0
+            longest = 0
+            for item in out:
+                run = run + 1 if item == topic else 0
+                longest = max(longest, run)
+            assert longest <= 2
+
+    def test_dominant_topic_gives_best_effort(self):
+        """Одна тема занимает больше половины — соседних различий не бывает,
+        но раскладка всё равно сохраняет мультимножество."""
+        topics = ["А"] * 7 + ["Б"] * 2
+        out = interleave_topics(topics, random.Random(3))
+        assert len(out) == len(topics)
+        assert sorted(out) == sorted(topics)
+
+
+# ============================================================================
+# Порядок тем в промпте генератора
+# ============================================================================
+
+class TestTopicOrderInPrompt:
+    @pytest.mark.asyncio
+    async def test_topics_are_interleaved_in_prompt(self):
+        """Темы из плана попадают в промпт перемешанными, а не блоками."""
+        rag = _make_rag_with_chunks([101])
+        # 4 вопроса планировщику: две темы по 2.
+        planner = json.dumps({
+            "num_questions": 4,
+            "topics": [
+                {"topic": "тема A", "count": 2},
+                {"topic": "тема B", "count": 2},
+            ],
+        }, ensure_ascii=False)
+        # Микс medium на 4 вопроса: 2 single_choice, 1 multi_choice, 1 open_answer.
+        llm = _make_fake_llm([planner, llm_response(2, 1, 1)])
+        gen = TestGenerator(rag=rag, llm=llm)
+
+        task = CreateTestTask(
+            task_id="t1", test_id="T1", material_ids=[101], title="Quiz",
+            num_questions=None, difficulty="medium",
+        )
+        await gen.generate(task)
+        system = llm.calls[1]["system"]
+        # Темы идут вперемешку: рядом с «тема A» стоит «тема B».
+        lines = [line for line in system.splitlines() if "тема:" in line]
+        assert len(lines) == 4
+        topics_in_order = [line.split("«")[1].split("»")[0] for line in lines]
+        assert sorted(topics_in_order) == ["тема A", "тема A", "тема B", "тема B"]
+        assert all(a != b for a, b in zip(topics_in_order, topics_in_order[1:]))
+
+    @pytest.mark.asyncio
+    async def test_question_types_stay_bound_to_positions(self):
+        """Перемешиваются только темы: типы вопросов остаются как дал spread_types."""
+        rag = _make_rag_with_chunks([101])
+        planner = json.dumps({
+            "num_questions": 4,
+            "topics": [{"topic": "тема A", "count": 2}, {"topic": "тема B", "count": 2}],
+        }, ensure_ascii=False)
+        llm = _make_fake_llm([planner, llm_response(2, 1, 1)])
+        gen = TestGenerator(rag=rag, llm=llm)
+
+        task = CreateTestTask(
+            task_id="t1", test_id="T1", material_ids=[101], title="Quiz",
+            num_questions=None, difficulty="medium",
+        )
+        await gen.generate(task)
+        system = llm.calls[1]["system"]
+        expected = spread_types(question_mix(4, "medium"))
+        for i, qtype in enumerate(expected, start=1):
+            assert f"{i}. [{qtype}]" in system
+
+
+# ============================================================================
+# Лимит вариантов ответа (MAX_OPTIONS)
+# ============================================================================
+
+class TestMaxOptions:
+    """Вариантов ответа — не больше MAX_OPTIONS.
+
+    Правило держится в трёх местах: промпт, JSON Schema и детерминированная
+    проверка ответа. Проверка в коде — главная: схема у провайдера может
+    деградировать до `json_object` и тогда не ограничивает ничего.
+    """
+
+    def test_prompt_states_the_limit(self):
+        prompt = _system_prompt(5, "medium", ["single_choice"] * 5, None)
+        assert f"не больше {MAX_OPTIONS} вариантов" in prompt
+
+    def test_prompt_forbids_six_options(self):
+        prompt = _system_prompt(5, "medium", ["multi_choice"] * 5, None)
+        assert "4-5 вариантов" in prompt
+        assert "Шесть и больше — брак" in prompt
+
+    def test_schema_caps_options(self):
+        schema = _question_schema(6, question_mix(6, "medium"), ["C1"])
+        branches = schema["properties"]["questions"]["items"]["anyOf"]
+        for branch in branches:
+            options = branch["properties"]["options"]
+            assert options["maxItems"] <= MAX_OPTIONS
+
+    def test_example_in_prompt_shows_five_options(self):
+        """Пример в промпте — не больше MAX_OPTIONS: модель копирует пример."""
+        prompt = _system_prompt(5, "medium", ["multi_choice"] * 5, None)
+        assert "<вариант F>" not in prompt
+
+    @pytest.mark.asyncio
+    async def test_five_options_are_accepted(self):
+        rag = _make_rag_with_chunks([101])
+        llm = _make_fake_llm([llm_response(1, 1, 0, multi_options=5)])
+        gen = TestGenerator(rag=rag, llm=llm)
+
+        task = CreateTestTask(
+            task_id="t1", test_id="T1", material_ids=[101], title="Quiz",
+            num_questions=2, difficulty="easy",
+        )
+        test = await gen.generate(task)
+        multi = [q for q in test.questions if q.type_question == "multi_choice"]
+        assert multi and all(len(q.options) == 5 for q in multi)
+
+    @pytest.mark.asyncio
+    async def test_six_options_trigger_regeneration(self):
+        """Шесть вариантов — брак: вторая попытка с уточнением, а не тихий брак."""
+        rag = _make_rag_with_chunks([101])
+        llm = _make_fake_llm([
+            llm_response(1, 1, 0, multi_options=6),
+            llm_response(1, 1, 0, multi_options=5),
+        ])
+        gen = TestGenerator(rag=rag, llm=llm)
+
+        task = CreateTestTask(
+            task_id="t1", test_id="T1", material_ids=[101], title="Quiz",
+            num_questions=2, difficulty="easy",
+        )
+        test = await gen.generate(task)
+        assert len(llm.calls) == 2
+        assert "ВНИМАНИЕ" in llm.calls[1]["user"]
+        assert f"больше {MAX_OPTIONS}" in llm.calls[1]["user"]
+        multi = [q for q in test.questions if q.type_question == "multi_choice"]
+        assert all(len(q.options) == 5 for q in multi)
+
+    @pytest.mark.asyncio
+    async def test_persistent_six_options_raise(self):
+        """Две попытки с шестью вариантами → ValueError, а не «как получилось»."""
+        rag = _make_rag_with_chunks([101])
+        llm = _make_fake_llm([
+            llm_response(1, 1, 0, multi_options=6),
+            llm_response(1, 1, 0, multi_options=6),
+        ])
+        gen = TestGenerator(rag=rag, llm=llm)
+
+        task = CreateTestTask(
+            task_id="t1", test_id="T1", material_ids=[101], title="Quiz",
+            num_questions=2, difficulty="easy",
+        )
+        with pytest.raises(ValueError, match="question-type mix"):
+            await gen.generate(task)
+
+    @pytest.mark.asyncio
+    async def test_options_are_not_truncated_silently(self):
+        """Обрезать варианты нельзя: `correct_index` после обрезки сьезжает."""
+        rag = _make_rag_with_chunks([101])
+        llm = _make_fake_llm([
+            llm_response(1, 1, 0, multi_options=6),
+            llm_response(1, 1, 0, multi_options=6),
+        ])
+        gen = TestGenerator(rag=rag, llm=llm)
+
+        task = CreateTestTask(
+            task_id="t1", test_id="T1", material_ids=[101], title="Quiz",
+            num_questions=2, difficulty="easy",
+        )
+        with pytest.raises(ValueError):
+            await gen.generate(task)
+        # Ответ не «починен» — он не вышел наружу вовсе.
+        assert len(llm.calls) == 2

@@ -264,3 +264,184 @@ class TestQuestionCountBounds:
         plan = await plan_test(llm, digest="текст материала")
         assert plan.num_questions == MAX_QUESTIONS
         assert len(plan.topics) == MAX_QUESTIONS
+
+
+# ============================================================================
+#  Новый формат topics: тема + количество вопросов на неё
+# ============================================================================
+
+class TestGroupedTopics:
+    """Темы идут ГРУППАМИ: `{"topic": "...", "count": N}`.
+
+    Арифметику (сколько вопросов досталось каждой теме) считает код, а не LLM:
+    список `topics` разворачивается в список длиной ровно `num_questions`, где
+    тема повторяется столько раз, сколько ей досталось вопросов.
+    """
+
+    def test_grouped_topics_expand_to_num_questions(self):
+        plan = TestPlan.from_dict({
+            "num_questions": 7,
+            "topics": [
+                {"topic": "Сортировка", "count": 4},
+                {"topic": "Хеш-таблицы", "count": 3},
+            ],
+        })
+        assert len(plan.topics) == 7
+        assert plan.topics == [
+            "Сортировка", "Сортировка", "Сортировка", "Сортировка",
+            "Хеш-таблицы", "Хеш-таблицы", "Хеш-таблицы",
+        ]
+
+    def test_thirty_questions_give_eight_topics_in_groups(self):
+        """Заказчик: ~8 тем по 3-4 вопроса на 30 вопросов."""
+        plan = TestPlan.from_dict({
+            "num_questions": 30,
+            "topics": [
+                {"topic": f"тема {i}", "count": 4 if i < 6 else 3}
+                for i in range(8)
+            ],
+        })
+        assert len(plan.topics) == 30
+        assert len(set(plan.topics)) == 8
+        counts = {t: plan.topics.count(t) for t in set(plan.topics)}
+        # Сумма count'ов = 30 = числу вопросов, поэтому распределение точное:
+        # шесть тем по 4 вопроса и две по 3.
+        assert sorted(counts.values()) == [3, 3, 4, 4, 4, 4, 4, 4]
+
+    def test_sum_not_equal_to_num_questions_is_normalised(self):
+        """Сумма count'ов не совпала с num_questions — план всё равно верный."""
+        plan = TestPlan.from_dict({
+            "num_questions": 10,
+            "topics": [
+                {"topic": "А", "count": 4},
+                {"topic": "Б", "count": 4},
+            ],
+        })
+        assert len(plan.topics) == 10
+        assert plan.topics.count("А") == 5
+        assert plan.topics.count("Б") == 5
+
+    def test_sum_greater_than_num_questions_is_normalised(self):
+        """count'ов больше, чем вопросов, — лишнее срезается."""
+        plan = TestPlan.from_dict({
+            "num_questions": 6,
+            "topics": [
+                {"topic": "А", "count": 5},
+                {"topic": "Б", "count": 5},
+            ],
+        })
+        assert len(plan.topics) == 6
+        assert plan.topics.count("А") == 3
+        assert plan.topics.count("Б") == 3
+
+    @pytest.mark.parametrize("bad_count", [0, -3, "мусор", None, 1.7])
+    def test_invalid_count_does_not_break_plan(self, bad_count):
+        """count = 0 или мусор — тема не ломает план: план всё равно на N вопросов."""
+        plan = TestPlan.from_dict({
+            "num_questions": 4,
+            "topics": [
+                {"topic": "А", "count": bad_count},
+                {"topic": "Б", "count": 2},
+            ],
+        })
+        assert len(plan.topics) == 4
+        assert set(plan.topics) <= {"А", "Б"}
+        assert "А" in plan.topics
+
+    def test_topic_without_name_is_dropped(self):
+        """Тема без названия (пустая или без поля topic) — отбрасывается."""
+        plan = TestPlan.from_dict({
+            "num_questions": 3,
+            "topics": [
+                {"topic": "", "count": 3},
+                {"count": 2},
+                {"topic": "   ", "count": 1},
+                {"topic": "Нормальная", "count": 3},
+            ],
+        })
+        assert len(plan.topics) == 3
+        assert set(plan.topics) == {"Нормальная"}
+
+    def test_duplicate_topics_are_merged(self):
+        """Точные дубли названий объединяются (count'ы суммируются).
+
+        После объединения две темы с весами 4 и 2 на 6 вопросов: метод
+        наибольших остатков даёт по 3 каждой (веса пропорциональны).
+        """
+        plan = TestPlan.from_dict({
+            "num_questions": 6,
+            "topics": [
+                {"topic": "Сортировка", "count": 2},
+                {"topic": "Сортировка", "count": 2},
+                {"topic": "Стек", "count": 2},
+            ],
+        })
+        assert len(plan.topics) == 6
+        assert set(plan.topics) == {"Сортировка", "Стек"}
+        assert plan.topics.count("Сортировка") == 3
+        assert plan.topics.count("Стек") == 3
+
+    def test_all_topics_dropped_raises(self):
+        """Не осталось ни одной темы — ValueError, как и на пустых темах."""
+        with pytest.raises(ValueError, match="topics must not be empty"):
+            TestPlan.from_dict({
+                "num_questions": 3,
+                "topics": [{"topic": "", "count": 3}],
+            })
+
+    def test_empty_topics_list_raises(self):
+        with pytest.raises(ValueError, match="topics must not be empty"):
+            TestPlan.from_dict({"num_questions": 3, "topics": []})
+
+    def test_old_format_still_works(self):
+        """Старый формат (список строк) работает как раньше — ровно N строк."""
+        plan = TestPlan.from_dict({
+            "num_questions": 3,
+            "topics": ["а", "б", "в"],
+        })
+        assert plan.topics == ["а", "б", "в"]
+
+    def test_old_format_with_wrong_length_raises(self):
+        """Старый формат с неверной длиной — по-прежнему ValueError."""
+        with pytest.raises(ValueError, match="topics count"):
+            TestPlan.from_dict({"num_questions": 5, "topics": ["а", "б"]})
+
+    def test_schema_uses_grouped_topics(self):
+        """Схема планировщика — новый формат: topics = массив объектов."""
+        schema = _plan_schema()
+        items = schema["properties"]["topics"]["items"]
+        assert items["type"] == "object"
+        assert items["required"] == ["topic", "count"]
+        assert items["additionalProperties"] is False
+        assert items["properties"]["topic"]["type"] == "string"
+        assert items["properties"]["count"]["minimum"] == 1
+        assert items["properties"]["count"]["maximum"] == MAX_QUESTIONS
+        assert schema["properties"]["topics"]["minItems"] == 1
+        assert schema["properties"]["topics"]["maxItems"] == MAX_QUESTIONS
+
+    @pytest.mark.asyncio
+    async def test_plan_test_accepts_grouped_topics(self):
+        """Планировщик отдаёт новый формат — план собирается и разворачивается."""
+        llm = _make_llm([json.dumps({
+            "num_questions": 8,
+            "topics": [
+                {"topic": "тема 1", "count": 4},
+                {"topic": "тема 2", "count": 4},
+            ],
+        })])
+        plan = await plan_test(llm, digest="текст материала")
+        assert plan.num_questions == 8
+        assert len(plan.topics) == 8
+        assert plan.topics.count("тема 1") == 4
+        assert plan.topics.count("тема 2") == 4
+
+    @pytest.mark.asyncio
+    async def test_prompt_describes_grouped_topics(self):
+        """Промпт планировщика объясняет новый формат: темы с количеством."""
+        llm = _make_llm([json.dumps({"num_questions": 1, "topics": ["тема"]})])
+        await plan_test(llm, digest="текст материала")
+        system = llm.requests[0]["system"]
+        assert "count" in system
+        assert "3-4 вопроса" in system
+        assert "объедини" in system
+        assert '"topics": [{"topic"' in system
