@@ -23,6 +23,7 @@ from loguru import logger
 
 from app.core.config import Settings, get_settings
 from app.core.db import install_json_codecs
+from app.services.test_size import MaterialVolume
 
 
 def _normalize(v: np.ndarray) -> np.ndarray:
@@ -66,6 +67,7 @@ class VectorStore(Protocol):
         self, material_id: str, limit: int | None = None,
     ) -> list[Hit]: ...
     async def get_chunk_count(self, material_id: str) -> int: ...
+    async def get_material_volume(self, material_id: str) -> MaterialVolume: ...
     async def has_material(self, material_id: str) -> bool: ...
     async def materials_indexed(self) -> set[str]: ...
     def __len__(self) -> int: ...
@@ -175,6 +177,33 @@ class InMemoryVectorStore:
         """Сколько чанков у материала — нужно, чтобы решить, влезает ли он
         в контекст целиком."""
         return sum(1 for m in self._materials() if m == material_id)
+
+    async def get_material_volume(self, material_id: str) -> MaterialVolume:
+        """Объём материала: страницы, чанки и символы.
+
+        Размер теста — функция объёма материала, а не оценки модели, поэтому
+        хранилище должно отдавать объём детерминированно (см.
+        `app/services/test_size.py`).
+
+        Номера страниц есть не у всех форматов: если ни у одного чанка их
+        нет, `pages` остаётся None, и объём оценивается по символам.
+        """
+        chunks = 0
+        chars = 0
+        pages: list[int] = []
+        for cid in self._chunks:
+            text, _vec, mid, page, _head, _ordn = self._entry(cid)
+            if mid != material_id:
+                continue
+            chunks += 1
+            chars += len(text)
+            if page is not None:
+                pages.append(int(page))
+        return MaterialVolume(
+            pages=max(pages) if pages else None,
+            chunks=chunks,
+            chars=chars,
+        )
 
 
 # ============================================================================
@@ -349,6 +378,38 @@ class PgVectorStore:
                 material_id,
             )
         return int(n or 0)
+
+    async def get_material_volume(self, material_id: str) -> MaterialVolume:
+        """Объём материала: страницы, чанки и символы.
+
+        `MAX(page_number)` — ТОЧНОЕ число страниц PDF: номера страниц в
+        `material_chunks` проставлены чанкером при разборе исходника, и
+        максимум по ним совпадает с реальным числом страниц документа.
+
+        Если номеров страниц нет ни у одного чанка (формат без страниц),
+        `MAX` вернёт NULL — `pages` останется None, и объём оценится по
+        символам.
+        """
+        await self.connect()
+        async with self._pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                SELECT MAX(page_number) AS pages,
+                       COUNT(*) AS chunks,
+                       COALESCE(SUM(length(text_chunk)), 0) AS chars
+                FROM material_chunks
+                WHERE material_id::text = $1
+                """,
+                material_id,
+            )
+        pages = row["pages"]
+        # asyncpg отдаёт COUNT/SUM как int/Decimal — приводим к int, иначе
+        # дальше по объёму арифметика поедет.
+        return MaterialVolume(
+            pages=int(pages) if pages is not None else None,
+            chunks=int(row["chunks"] or 0),
+            chars=int(row["chars"] or 0),
+        )
 
     async def __len__(self) -> int:
         await self.connect()

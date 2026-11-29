@@ -16,26 +16,34 @@
 одного правила и синхронизировать их.
 
 Логика:
-  1. Считаем, сколько чанков в материалах (RAGService.count_material_chunks).
-     Дальше — гибрид:
+  1. Считаем объём материала (RAGService.material_volume): страницы, чанки и
+     символы. Число чанков выбирает путь сбора, а объём — размер теста:
        - материал влезает в контекст целиком (≤ MAX_CONTEXT_CHUNKS чанков) —
          берём его весь и работаем как раньше;
        - материал больше — идём через map-reduce (services/test_facts.py):
-         LLM выписывает проверяемые факты по ВСЕМУ документу, темы и размер
-         теста берём оттуда же. Иначе «первые N чанков» — это меньше трети
-         лекции, и вопросы получаются однобокими.
+         LLM выписывает проверяемые факты по ВСЕМУ документу, темы берём оттуда
+         же. Иначе «первые N чанков» — это меньше трети лекции, и вопросы
+         получаются однобокими.
   2. Собираем текстовый «дайджест» с разделителями; каждый чанк помечен
      короткой меткой («C7»), по ней вопрос привязывается к источнику.
-  3. Если num_questions не задан — планировщик (services/test_planner.py) решает,
-     сколько вопросов покрывает материал, и по каким темам их спросить (темы
-     идут группами: 3-4 вопроса на тему).
+  3. Размер теста считает КОД по объёму материала (services/test_size.py): число
+     страниц → число вопросов по таблице владельца (1 страница → 3 вопроса,
+     2 → 5, 5 → 10, 10 → 15, 50 → 30, 100 → 30; промежуточные — линейно).
+     Модель размер не выбирает. Планировщик (services/test_planner.py) зовётся
+     только за ТЕМАМИ: «по каким темами спросить это число вопросов» (темы идут
+     группами: 3-4 вопроса на тему).
   4. Считаем микс (question_mix) и раскладываем типы по вопросам (spread_types),
      чтобы они чередувались, а не шли блоками. Порядок ТЕМ перемешиваем
      (interleave_topics), чтобы вопросы по одной теме не стояли рядом.
   5. LLMClient.chat_json() с промптом и JSON Schema: ровно N вопросов нужных типов.
   6. Если LLM вернула неверный микс — ещё одна попытка с уточняющим промптом.
-  7. Если и вторая попытка не сошлась — ValueError. Молча заменять open_answer
-     на single_choice нельзя: тест получится не того состава, о котором просили.
+  7. Микс может ДЕГРАДИРОВАТЬ вниз по лестнице open_answer → multi_choice →
+     single_choice: если из материала не получается содержательный открытый
+     вопрос, вопрос заменяется закрытым по сути. Такой микс принимается (с
+     подробным логом), потому что тест без вопросов хуже, чем тест с другим
+     составом. Расхождение, которое НЕ объясняется сдвигом по лестнице (например
+     модель навыдумала больше open_answer, чем просили) — ошибка модели, а не
+     «материал не тянет»: вторая попытка, затем ValueError.
   8. Число вариантов ответа ограничено MAX_OPTIONS (5) в трёх местах: в промпте,
      в JSON Schema (maxItems) и детерминированной проверкой ответа. Обрезать
      лишние варианты нельзя — сдвинется answer_key.correct_index.
@@ -54,11 +62,13 @@ from typing import Any
 
 from loguru import logger
 
-from app.contracts import MAX_QUESTIONS, CreateTestTask, Test, TestQuestion
+from app.contracts import CreateTestTask, Test, TestQuestion
 from app.services.llm import LLMClient, payloads_enabled
+from app.services.option_order import shuffle_answer_options
 from app.services.rag import ChunkRef, RAGService
 from app.services.test_facts import Fact, collect_facts
 from app.services.test_planner import plan_test
+from app.services.test_size import pages_for_material, questions_for_pages
 
 
 # Доли типов вопросов по уровню сложности (требование заказчика).
@@ -302,6 +312,86 @@ def _count_types(questions: list[TestQuestion]) -> dict[str, int]:
     return counts
 
 
+# Лестница деградации типов: если содержательного вопроса типа не выходит,
+# берём следующий тип — от открытого к закрытому.
+TYPE_LADDER: tuple[str, ...] = ("open_answer", "multi_choice", "single_choice")
+
+
+def _mix_state(want: dict[str, int], got: dict[str, int]) -> str:
+    """Классифицировать расхождение микса: exact | degraded | wrong.
+
+    `exact` — микс сошёлся ровно (`got == want`).
+
+    `degraded` — расхождение объясняется ТОЛЬКО сдвигом вниз по лестнице
+    open_answer → multi_choice → single_choice: не хватило `d1` открытых
+    вопросов, и `d2` из них не удалось закрыть как multi_choice, поэтому
+
+        got[open]   = want[open]   − d1
+        got[multi]  = want[multi]  + d1 − d2
+        got[single] = want[single] + d2
+
+    при d1, d2 ≥ 0. Первое неравенство ниже даёт d1 ≥ 0, второе — d2 ≥ 0
+    (суммы по типам у обоих наборов равны N, поэтому третье условие из второго
+    следует само). Именно поэтому условие именно такое, а не «любая
+    терпимость к расхождениям»: принять можно ровно те случаи, где недобор
+    открытых ушёл ВНИЗ по лестнице, а не «куда попало». Модель, навыдумавшая
+    больше open_answer, чем просили, — это сбой модели, а не «материал не
+    тянет», и такой микс не принимается.
+
+    `wrong` — всё остальное: расхождение не укладывается в сдвиг по лестнице.
+    """
+    if got == want:
+        return "exact"
+    want_open = want.get("open_answer", 0)
+    got_open = got.get("open_answer", 0)
+    want_open_multi = want_open + want.get("multi_choice", 0)
+    got_open_multi = got_open + got.get("multi_choice", 0)
+    if got_open <= want_open and got_open_multi <= want_open_multi:
+        return "degraded"
+    return "wrong"
+
+
+def _mix_log_detail(want: dict[str, int], got: dict[str, int]) -> str:
+    """Человекочитаемое описание деградации: «тип → сколько стало»."""
+    parts = [
+        f"{t} {want.get(t, 0)} → {got.get(t, 0)}"
+        for t in TYPE_LADDER
+    ]
+    return ", ".join(parts)
+
+
+def _correct_positions(
+    questions: list[TestQuestion],
+) -> dict[tuple[str, int], dict[int, int]]:
+    """Распределение позиций правильных ответов по группам вопросов.
+
+    Группа — пара (тип вопроса, число вариантов): считаются они по
+    отдельности, потому что позиции в вопросах с разным числом вариантов —
+    разные пространства (в вопросе с 3 вариантами позиции 3 не существует).
+    Поэтому и в логе они сведены по группам: если свести по типу, сумма по
+    группам с разным числом вариантов выглядит неровной, и читатель решит,
+    что перестановка сломалась.
+
+    Счётчики по группам НЕ равны: перестановка случайная, а не выровненная,
+    поэтому числа скачут. Это ожидаемо — видно лишь, что перекос «правильный
+    ответ всегда первый» ушёл: правильный вариант больше не стоит на одной
+    позиции чаще, чем на остальных. Тексты вопросов в лог не попадают —
+    только индексы и их счётчики.
+    """
+    positions: dict[tuple[str, int], dict[int, int]] = {}
+    for q in questions:
+        if q.type_question == "single_choice":
+            idx = q.answer_key.get("correct_index")
+            if isinstance(idx, int) and not isinstance(idx, bool):
+                bucket = positions.setdefault((q.type_question, len(q.options)), {})
+                bucket[idx] = bucket.get(idx, 0) + 1
+        elif q.type_question == "multi_choice":
+            bucket = positions.setdefault((q.type_question, len(q.options)), {})
+            for idx in q.correct_indexes():
+                bucket[idx] = bucket.get(idx, 0) + 1
+    return positions
+
+
 def _plan_lines(
     types: list[str],
     topics: list[str] | None,
@@ -402,13 +492,13 @@ def _system_prompt(
         "questions": _example_questions(types, topics),
     }
     plan_head = (
-        f"Вопросов ровно {num_questions}. У каждого вопроса свой тип, своя тема и свой "
-        f"опорный факт — не меняй тип, не меняй тему, не добавляй вопросов сверх плана. "
+        f"Вопросов ровно {num_questions}. У каждого вопроса своя тема и свой опорный факт — "
+        f"не меняй тему, не добавляй вопросов сверх плана. "
         f"Вопрос строй по своему факту, а source_chunk_ref укажи на блок из скобок."
         if facts
         else (
-            f"Вопросов ровно {num_questions}. У каждого вопроса свой тип и своя тема — "
-            f"не меняй тип, не меняй тему, не добавляй вопросов сверх плана."
+            f"Вопросов ровно {num_questions}. У каждого вопроса своя тема — "
+            f"не меняй тему, не добавляй вопросов сверх плана."
         )
     )
     return f"""\
@@ -434,8 +524,7 @@ answer_key.reference_answer.
 === СЛОЖНОСТЬ: {difficulty} ===
 {difficulty_text}
 Сложность задаёт ГЛУБИНУ вопроса внутри его типа, а не сам тип. Если материал не позволяет \
-спросить на полную глубину — сформулируй проще, но тип вопроса НЕ меняй. Это важнее, чем \
-«сложный» open_answer превратился в single_choice.
+спросить на полную глубину — сформулируй проще.
 
 === ЧТО НЕ ЯВЛЯЕТСЯ МАТЕРИАЛОМ ===
 Материал может содержать служебный текст: шапки писем и приказов, реквизиты
@@ -474,6 +563,13 @@ reference_answer — полный эталон.
 12. Порядок вопросов в ответе — ровно как в плане. Темы в плане идут вперемешку, чтобы
     вопросы по одной теме не стояли рядом: тему вопроса не меняй, но и не собирай
     однотипные вопросы в кучу.
+13. Правильный вариант не привязывай к позиции — он должен выглядеть так же, как \
+остальные. В answer_key.explanation не называй вариант буквой или номером \
+(«вариант Б», «третий вариант»): объясняй смысл ответа.
+14. Если из материала не получается содержательный вопрос заданного типа — замени его \
+на вопрос следующего типа по лестнице open_answer → multi_choice → single_choice. \
+Лучше закрытый вопрос по сути, чем пустой открытый. Тип из плана — подсказка, \
+а не жёсткий контракт.
 
 === ФОРМАТ ОТВЕТА ===
 {json.dumps(example, ensure_ascii=False, indent=2)}
@@ -632,6 +728,10 @@ class _Plan:
 
     `facts` — на map-пути по одному факту на вопрос (тема + блок-источник),
     на fast-пути пусто: там темы пришли из планировщика, а фактов нет.
+
+    `pages` и `chars` — объём материала, по которому КОД посчитал размер
+    теста. Заполняются обоими путями, чтобы лог был полным: видно, из какого
+    объёма выросло число вопросов.
     """
 
     __test__ = False  # не pytest-класс
@@ -642,6 +742,8 @@ class _Plan:
     topics: list[str] | None
     path: str
     facts: list[Fact]
+    pages: int
+    chars: int
 
 
 def _trim_facts(facts: list[Fact], limit: int) -> list[Fact]:
@@ -673,33 +775,48 @@ def _trim_facts(facts: list[Fact], limit: int) -> list[Fact]:
 
 class TestGenerator:
     __test__ = False  # не pytest-класс
-    def __init__(self, rag: RAGService | None = None, llm: LLMClient | None = None) -> None:
+    def __init__(
+        self,
+        rag: RAGService | None = None,
+        llm: LLMClient | None = None,
+        rng: random.Random | None = None,
+    ) -> None:
         self.rag = rag or RAGService()
         self.llm = llm or LLMClient()
+        self.rng = rng or random.Random()
 
     # ---- сбор контекста --------------------------------------------------
 
     async def _plan_context(self, task: CreateTestTask) -> "_Plan":
         """Решить, как собирать контекст: целиком или через map-reduce.
 
-        Порог — `MAX_CONTEXT_CHUNKS` чанков на все материалы. Материал
-        помещается — отдаём его целиком, планировщик сам разберётся с
-        размером и темами. Не помещается — идём через map-reduce: сначала
-        факты по всему документу, потом тест по ним.
-        """
-        total = await self.rag.count_material_chunks(task.material_ids)
-        if total <= MAX_CONTEXT_CHUNKS:
-            return await self._plan_from_context(task)
-        logger.info(
-            f"TestGenerator: материалы — {total} чанков (больше {MAX_CONTEXT_CHUNKS}), "
-            f"идём через map-reduce"
-        )
-        return await self._plan_from_facts(task)
+        Объём материала снимается ОДНИМ вызовом `RAGService.material_volume`:
+        из него берутся и число чанков (порог пути), и объём в страницах/символах
+        (из него код считает размер теста). Два запроса к хранилищу были бы
+        избыточны — объём и так считается целиком.
 
-    async def _plan_from_context(self, task: CreateTestTask) -> "_Plan":
+        Порог — `MAX_CONTEXT_CHUNKS` чанков на все материалы. Материал
+        помещается — отдаём его целиком. Не помещается — идём через map-reduce:
+        сначала факты по всему документу, потом тест по ним.
+        """
+        volume = await self.rag.material_volume(task.material_ids)
+        pages = pages_for_material(volume.pages, volume.chars)
+        if volume.chunks <= MAX_CONTEXT_CHUNKS:
+            return await self._plan_from_context(task, pages, volume.chars)
+        logger.info(
+            f"TestGenerator: материалы — {volume.chunks} чанков "
+            f"(больше {MAX_CONTEXT_CHUNKS}), идём через map-reduce"
+        )
+        return await self._plan_from_facts(task, pages, volume.chars)
+
+    async def _plan_from_context(
+        self, task: CreateTestTask, pages: int, chars: int,
+    ) -> "_Plan":
         """Материал влезает в контекст целиком — отдаём его как есть.
 
-        Размер и темы определяет планировщик (`test_planner.plan_test`).
+        Размер теста — функция объёма материала: `questions_for_pages(pages)`.
+        Планировщик (`test_planner.plan_test`) зовётся только за ТЕМАМИ — их он
+        и даёт, число вопросов он не выбирает.
         """
         context = await self.rag.context_for_materials(
             task.material_ids, max_chunks_total=MAX_CONTEXT_CHUNKS,
@@ -707,8 +824,8 @@ class TestGenerator:
         digest = _format_digest(context)
         topics: list[str] | None = None
         if task.num_questions is None:
-            plan = await plan_test(self.llm, digest)
-            num_questions = plan.num_questions
+            num_questions = questions_for_pages(pages)
+            plan = await plan_test(self.llm, digest, num_questions)
             # Темы перемешиваем: вопросы по одной теме не должны стоять рядом.
             topics = interleave_topics(plan.topics)
         else:
@@ -720,27 +837,39 @@ class TestGenerator:
             topics=topics,
             path="fast",
             facts=[],
+            pages=pages,
+            chars=chars,
         )
 
-    async def _plan_from_facts(self, task: CreateTestTask) -> "_Plan":
+    async def _plan_from_facts(
+        self, task: CreateTestTask, pages: int, chars: int,
+    ) -> "_Plan":
         """Материал больше контекста — собираем факты по всему документу.
 
         Map-фаза (`test_facts.collect_facts`) разбирает ВСЕ блоки материала и
         выписывает проверяемые факты; reduce выбирает из них не больше
-        `MAX_QUESTIONS` так, чтобы темы шли по 3-4 вопроса и не стояли рядом.
+        `max_facts` так, чтобы темы шли по 3-4 вопроса и не стояли рядом.
 
         В контекст генератора попадают только блоки-источники этих фактов:
         в промпте ровно столько текста, сколько нужно, и ни блока «про
-        запас». Размер теста и темы берём оттуда же — планировщик на этом
-        пути не зовём: он смотрел бы на обрезанный контекст и не увидел бы
-        материала целиком.
+        запас». Размер теста — по объёму материала, как и на fast-пути;
+        планировщик на этом пути не зовём: он смотрел бы на обрезанный контекст и
+        не увидел бы материала целиком.
+
+        Итоговый размер — `len(facts)`: фактов может оказаться меньше, чем
+        положено по объёму, и добивать их нечем.
         """
         all_context = await self.rag.all_chunks_for_materials(task.material_ids)
         flat = [c for _mid, chunks in all_context for c in chunks]
         if not flat:
             raise ValueError("no context retrieved for given material_ids")
+        num_questions = (
+            task.num_questions
+            if task.num_questions is not None
+            else questions_for_pages(pages)
+        )
         try:
-            factset = await collect_facts(self.llm, flat, max_facts=MAX_QUESTIONS)
+            factset = await collect_facts(self.llm, flat, max_facts=num_questions)
         except RuntimeError as e:
             raise ValueError(f"failed to collect facts from material: {e}") from e
 
@@ -765,6 +894,8 @@ class TestGenerator:
             topics=[f.topic for f in facts],
             path="map-reduce",
             facts=facts,
+            pages=pages,
+            chars=chars,
         )
 
     async def generate(self, task: CreateTestTask) -> Test:
@@ -801,6 +932,11 @@ class TestGenerator:
             f"Название теста: {task.title}\n\n"
             f"Материалы:\n{plan.digest}\n\n"
             f"Сгенерируй тест строго в указанном JSON-формате."
+        )
+
+        logger.info(
+            f"TestGenerator: pages={plan.pages} (chars={plan.chars}) → "
+            f"num_questions={plan.num_questions}"
         )
 
         logger.info(
@@ -850,6 +986,19 @@ class TestGenerator:
                 # чем привязка к чужому чанку.
                 q.source_chunk_id = ref_to_chunk.get(q.source_chunk_ref or "")
 
+            # Переставляем варианты ответа: LLM ставит правильный вариант на
+            # одну и ту же позицию (обычно в первую), и тест можно завалить,
+            # не читая материал. Перестановку делает код, а не промпт: правило
+            # в промпте модель нарушает один раз — и весь тест снова
+            # угадывается. Варианты и `answer_key` перемещаются вместе, так
+            # что эталон остаётся самодостаточным.
+            shuffle_answer_options(test.questions, rng=self.rng)
+            logger.info(
+                "TestGenerator: позиции правильных ответов "
+                "(тип, число вариантов → счётчики позиций): {}",
+                _correct_positions(test.questions),
+            )
+
             # Разобранный JSON вопросов — целиком, на каждой попытке: так видно
             # сами вопросы и то, почему пошла вторая попытка (неверный микс).
             # Логируем ПОСЛЕ подстановки source_chunk_id — в логе должен быть
@@ -866,12 +1015,27 @@ class TestGenerator:
                 )
 
             got = _count_types(test.questions)
-            mix_ok = len(test.questions) == plan.num_questions and got == counts
+            count_ok = len(test.questions) == plan.num_questions
             # Вариантов ответа должно быть не больше MAX_OPTIONS. Обрезать их
             # нельзя: `answer_key.correct_index` после обрезки укажет на
             # другой вариант. Поэтому такой ответ — брак, его переделывают.
             over = [q for q in test.questions if len(q.options) > MAX_OPTIONS]
+
+            # Микс: точное совпадение ИЛИ деградация вниз по лестнице
+            # open_answer → multi_choice → single_choice. Деградация допустима:
+            # если из материала не получается содержательный открытый вопрос,
+            # его место занимает закрытый по сути. Расхождение, которое лестницей
+            # не объясняется (модель навыдумала больше open_answer, чем просили) —
+            # это сбой модели, а не «материал не тянет», и тест не принимается.
+            state = _mix_state(counts, got)
+            mix_ok = count_ok and state in ("exact", "degraded")
             if mix_ok and not over:
+                if state == "degraded":
+                    logger.info(
+                        f"TestGenerator: микс деградирован — "
+                        f"{_mix_log_detail(counts, got)} "
+                        f"(материал не тянул открытые)"
+                    )
                 # Перенумеровываем вопросы в 1..N по порядку списка. JSON Schema
                 # ограничивает `id` диапазоном 1..N, но не гарантирует ни
                 # уникальность, ни порядок: модель может вернуть [1,1,3] или
@@ -888,6 +1052,7 @@ class TestGenerator:
                 f"+ {got['open_answer']} open_answer), expected {plan.num_questions} "
                 f"({counts['single_choice']} single_choice + {counts['multi_choice']} multi_choice "
                 f"+ {counts['open_answer']} open_answer); "
+                f"состояние микса: {state}; "
                 f"вопросов с лишними вариантами: {len(over)}"
             )
             problems: list[str] = []
@@ -907,14 +1072,18 @@ class TestGenerator:
                 "\n\nВНИМАНИЕ: предыдущий ответ был неверным — "
                 + "; ".join(problems)
                 + ". Сверься с планом — у каждого номера вопроса указаны его тип и тема. "
-                "Пересчитай type_question и options у каждого вопроса перед отправкой."
+                "Пересчитай type_question и options у каждого вопроса перед отправкой. "
+                "Если по плану должен быть open_answer, а содержательного открытого "
+                "вопроса из материала не выходит — замени его на multi_choice, "
+                "а если и это не выходит — на single_choice."
             )
 
         raise ValueError(
             f"LLM did not produce the required question-type mix after "
             f"{_MAX_GENERATION_ATTEMPTS} attempts: expected {counts['single_choice']} single_choice "
             f"+ {counts['multi_choice']} multi_choice + {counts['open_answer']} open_answer, "
-            f"options <= {MAX_OPTIONS}"
+            f"options <= {MAX_OPTIONS}. Допустима деградация вниз по лестнице "
+            f"open_answer → multi_choice → single_choice"
         )
 
 

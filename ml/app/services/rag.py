@@ -8,6 +8,7 @@ from app.services.chunker import PAGE_BREAK, detect_heading, split_text_with_spa
 from app.services.embeddings import EmbeddingsClient
 from app.services.llm import LLMClient
 from app.services.reranker import Reranker
+from app.services.test_size import MaterialVolume
 from app.services.vector_store import (
     Hit,
     InMemoryVectorStore,
@@ -302,6 +303,41 @@ class RAGService:
         for mid in ids:
             total += await self._store.get_chunk_count(mid)
         return total
+
+    async def material_volume(self, material_ids: list[str | int]) -> MaterialVolume:
+        """Суммарный объём материалов — страницы, чанки и символы.
+
+        Размер теста — функция объёма материала, а не оценки модели: объём
+        считается детерминированно, по страницам (PDF) или по символам
+        (остальные форматы). См. `app/services/test_size.py`.
+
+        Чанки и символы складываются всегда, а страницы — только если номера
+        страниц известны у ВСЕХ материалов. Иначе страницы неизвестны
+        (`None`), и объём оценивается по символам: складывать страницы
+        частично известного набора нельзя — получится число, которое выглядит
+        точным, но им не является.
+        """
+        ids = [str(m) for m in material_ids]
+        if not ids:
+            return MaterialVolume(pages=None, chunks=0, chars=0)
+
+        chunks = 0
+        chars = 0
+        pages = 0
+        pages_known = True
+        for mid in ids:
+            vol = await self._store.get_material_volume(mid)
+            chunks += vol.chunks
+            chars += vol.chars
+            if vol.pages is None:
+                pages_known = False
+            else:
+                pages += vol.pages
+        return MaterialVolume(
+            pages=pages if pages_known else None,
+            chunks=chunks,
+            chars=chars,
+        )
 
     async def answer(
         self,

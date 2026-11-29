@@ -1,13 +1,21 @@
-"""Тесты планировщика размера теста (services/test_planner.py).
+"""Тесты планировщика ТЕМ теста (services/test_planner.py).
 
-Планировщик отвечает ДО генерации: сколько вопросов покрывает материал и на
-какие темы. От его ответа зависят и размер теста, и жёсткая JSON Schema
-генератора (minItems = maxItems = N), поэтому план должен быть валидным, а не
-«примерно правильным».
+Планировщик отвечает ДО генерации: по каким темам спросить известное число
+вопросов. Размер он НЕ выбирает — число приходит из кода (`test_size.py`),
+поэтому у планировщика в схеме ответа нет поля `num_questions`, а в ответе
+модели это поле просто игнорируется.
 
-Семантика размера: `num_questions` = число проверяемых фактов в материале,
-границы жёсткие 1..30. Если фактов 30 или больше — ровно 30; если 3 — 3.
-Backend в выборе размера не участвует, сложность на размер не влияет.
+Проверяем:
+  - размер берётся ИЗ КОДА: `plan_test(llm, digest, N)` возвращает план на N
+    вопросов, даже если модель ответила «num_questions: 99»;
+  - `TestPlan.from_dict(d, N)` берёт N из аргумента и клампит его в 1..30;
+  - схема ответа модели содержит только `topics` — второго источника правды
+    о размере быть не должно;
+  - промпт планировщика просит темы для заданного N и не содержит старых
+    фраз про «посчитай факты» / «если фактов 40 — верни 30»;
+  - retry планировщика: невалидный ответ → ещё одна попытка, и после
+    исчерпания попыток — RuntimeError;
+  - развёртка тем в список вопросов длиной ровно N.
 
 Здесь мок не подменяет `chat_json` целиком — подменяется только сырой вызов
 `_chat_once_raw`, чтобы проверить и retry из LLMClient, и схему, которая
@@ -53,51 +61,111 @@ def _make_llm(responses) -> LLMClient:
     return llm
 
 
+def _grouped(*pairs: tuple[str, int]) -> str:
+    """Ответ планировщика: темы с количеством вопросов на каждую."""
+    return json.dumps(
+        {"topics": [{"topic": name, "count": count} for name, count in pairs]},
+        ensure_ascii=False,
+    )
+
+
 # ============================================================================
 # TestPlan — валидация ответа планировщика
 # ============================================================================
 
 class TestPlanValidation:
-    def test_valid_plan(self):
-        plan = TestPlan.from_dict({
-            "num_questions": 5,
-            "topics": ["тема 1", "тема 2", "тема 3", "тема 4", "тема 5"],
-        })
-        assert plan.num_questions == 5
-        assert len(plan.topics) == 5
+    """Размер приходит из аргумента — ответ модели на него не влияет."""
+
+    def test_size_comes_from_argument(self):
+        plan = TestPlan.from_dict(
+            {"topics": ["т1", "т2", "т3"]}, 3,
+        )
+        assert plan.num_questions == 3
+        assert len(plan.topics) == 3
+
+    def test_model_num_questions_is_ignored(self):
+        """Поле `num_questions` в ответе модели — не источник правды."""
+        plan = TestPlan.from_dict(
+            {"num_questions": 99, "topics": ["т1", "т2", "т3"]}, 3,
+        )
+        assert plan.num_questions == 3
+        assert len(plan.topics) == 3
+
+    def test_model_num_questions_cannot_shrink_the_test(self):
+        """Даже если модель ответила «num_questions: 1», план остаётся на N."""
+        plan = TestPlan.from_dict(
+            {"num_questions": 1, "topics": ["т1", "т2", "т3"]}, 3,
+        )
+        assert plan.num_questions == 3
+        assert len(plan.topics) == 3
 
     def test_topics_count_must_match_num_questions(self):
+        """Старый формат: список строк ровно по N — иначе ValueError."""
         with pytest.raises(ValueError, match="topics count"):
-            TestPlan.from_dict({"num_questions": 5, "topics": ["одна тема"]})
-
-    def test_num_questions_below_minimum_is_clamped(self):
-        """JSON Schema этого не пропустит, но на json_object модель может ответить 0."""
-        plan = TestPlan.from_dict({"num_questions": 0, "topics": ["тема"]})
-        assert plan.num_questions == MIN_QUESTIONS
-
-    def test_num_questions_above_maximum_is_clamped(self):
-        plan = TestPlan.from_dict({
-            "num_questions": MAX_QUESTIONS + 1,
-            "topics": ["т"] * (MAX_QUESTIONS + 1),
-        })
-        assert plan.num_questions == MAX_QUESTIONS
-        assert len(plan.topics) == MAX_QUESTIONS
+            TestPlan.from_dict({"topics": ["одна тема"]}, 5)
 
     def test_extra_topics_are_truncated(self):
-        plan = TestPlan.from_dict({"num_questions": 2, "topics": ["а", "б", "в"]})
+        plan = TestPlan.from_dict({"topics": ["а", "б", "в"]}, 2)
         assert plan.topics == ["а", "б"]
 
     def test_minimum_is_one_question(self):
-        plan = TestPlan.from_dict({"num_questions": MIN_QUESTIONS, "topics": ["тема"]})
+        plan = TestPlan.from_dict({"topics": ["тема"]}, MIN_QUESTIONS)
         assert plan.num_questions == 1
 
     def test_empty_topic_raises(self):
         with pytest.raises(ValueError, match="topics must not be empty"):
-            TestPlan.from_dict({"num_questions": 2, "topics": ["тема", "   "]})
+            TestPlan.from_dict({"topics": ["тема", "   "]}, 2)
 
     def test_topics_must_be_list(self):
         with pytest.raises(ValueError, match="topics must be a list"):
-            TestPlan.from_dict({"num_questions": 1, "topics": "тема"})
+            TestPlan.from_dict({"topics": "тема"}, 1)
+
+    def test_empty_topics_list_raises(self):
+        with pytest.raises(ValueError, match="topics must not be empty"):
+            TestPlan.from_dict({"topics": []}, 3)
+
+
+# ============================================================================
+# Границы размера: 1..30, размер из кода
+# ============================================================================
+
+class TestQuestionCountBounds:
+    """Размер приходит из кода, но границы контракта (1..30) соблюдаются."""
+
+    def test_size_below_minimum_is_clamped(self):
+        """Объём посчитан неудачно — размер всё равно не меньше одного."""
+        plan = TestPlan.from_dict({"topics": ["тема"]}, 0)
+        assert plan.num_questions == MIN_QUESTIONS
+
+    def test_negative_size_is_clamped(self):
+        plan = TestPlan.from_dict({"topics": ["тема"]}, -5)
+        assert plan.num_questions == MIN_QUESTIONS
+
+    def test_size_above_maximum_is_clamped(self):
+        """Свыше 30 вопросов не делаем: это потолок контракта."""
+        plan = TestPlan.from_dict({"topics": ["т"] * (MAX_QUESTIONS + 1)}, 99)
+        assert plan.num_questions == MAX_QUESTIONS
+        assert len(plan.topics) == MAX_QUESTIONS
+
+    def test_model_size_cannot_exceed_maximum(self):
+        """Модель ответила 45, код посчитал 10 — побеждает код, но и он
+        зажат в границы."""
+        plan = TestPlan.from_dict(
+            {"num_questions": 45, "topics": ["т"] * 45}, 10,
+        )
+        assert plan.num_questions == 10
+        assert len(plan.topics) == 10
+
+    def test_small_size_is_kept(self):
+        """Маленький материал — маленький тест, добивать нечем."""
+        plan = TestPlan.from_dict({"topics": ["а", "б", "в"]}, 3)
+        assert plan.num_questions == 3
+        assert len(plan.topics) == 3
+
+    def test_thirty_questions_give_thirty_topics(self):
+        plan = TestPlan.from_dict({"topics": ["т"] * MAX_QUESTIONS}, MAX_QUESTIONS)
+        assert plan.num_questions == MAX_QUESTIONS
+        assert len(plan.topics) == MAX_QUESTIONS
 
 
 # ============================================================================
@@ -107,163 +175,178 @@ class TestPlanValidation:
 class TestPlanTest:
     @pytest.mark.asyncio
     async def test_returns_plan(self):
-        llm = _make_llm([json.dumps({
-            "num_questions": 5,
-            "topics": ["тема 1", "тема 2", "тема 3", "тема 4", "тема 5"],
-        })])
-        plan = await plan_test(llm, digest="текст материала")
+        llm = _make_llm([_grouped(("тема 1", 3), ("тема 2", 2))])
+        plan = await plan_test(llm, digest="текст материала", num_questions=5)
         assert plan.num_questions == 5
         assert plan.topics[0] == "тема 1"
+        assert len(plan.topics) == 5
+
+    @pytest.mark.asyncio
+    async def test_size_comes_from_code_not_from_model(self):
+        """Модель ответила 20, код посчитал 6 — план на 6 вопросов."""
+        llm = _make_llm([json.dumps({
+            "num_questions": 20,
+            "topics": [{"topic": "тема", "count": 20}],
+        })])
+        plan = await plan_test(llm, digest="текст материала", num_questions=6)
+        assert plan.num_questions == 6
+        assert len(plan.topics) == 6
 
     @pytest.mark.asyncio
     async def test_uses_json_schema(self):
-        llm = _make_llm([json.dumps({"num_questions": 1, "topics": ["тема"]})])
-        await plan_test(llm, digest="текст материала")
+        llm = _make_llm([_grouped(("тема", 1))])
+        await plan_test(llm, digest="текст материала", num_questions=1)
         assert llm.requests[0]["fmt"] == "json_schema"
         assert llm.requests[0]["schema"] == PLAN_SCHEMA
 
     @pytest.mark.asyncio
-    async def test_schema_bounds_match_contract(self):
-        assert PLAN_SCHEMA["properties"]["num_questions"]["minimum"] == MIN_QUESTIONS
-        assert PLAN_SCHEMA["properties"]["num_questions"]["maximum"] == MAX_QUESTIONS
+    async def test_schema_has_no_num_questions_field(self):
+        """В схеме ответа модели нет поля размера — планировщику оно не подлежит."""
+        llm = _make_llm([_grouped(("тема", 1))])
+        await plan_test(llm, digest="текст материала", num_questions=1)
+        schema = llm.requests[0]["schema"]
+        assert "num_questions" not in schema["properties"]
+        assert schema["required"] == ["topics"]
 
     @pytest.mark.asyncio
     async def test_digest_goes_to_llm(self):
-        llm = _make_llm([json.dumps({"num_questions": 1, "topics": ["тема"]})])
-        await plan_test(llm, digest="текст материала")
+        llm = _make_llm([_grouped(("тема", 1))])
+        await plan_test(llm, digest="текст материала", num_questions=1)
         request = llm.requests[0]
         assert "текст материала" in request["user"]
 
     @pytest.mark.asyncio
+    async def test_required_number_goes_to_llm(self):
+        """Планировщик знает, на сколько вопросов нужны темы."""
+        llm = _make_llm([_grouped(("тема", 7))])
+        await plan_test(llm, digest="текст материала", num_questions=7)
+        request = llm.requests[0]
+        assert "7" in request["user"]
+        assert "7" in request["system"]
+
+    @pytest.mark.asyncio
     async def test_difficulty_does_not_affect_prompt(self):
         """Сложность на размер не влияет: планировщик о ней не знает."""
-        llm = _make_llm([json.dumps({"num_questions": 1, "topics": ["тема"]})])
-        await plan_test(llm, digest="текст материала")
+        llm = _make_llm([_grouped(("тема", 1))])
+        await plan_test(llm, digest="текст материала", num_questions=1)
         system = llm.requests[0]["system"]
         assert "сложност" not in system.lower()
         assert "hard" not in system.lower()
 
     @pytest.mark.asyncio
     async def test_retries_on_invalid_plan(self):
-        """Темы не совпали с числом вопросов → LLMClient повторяет с уточнением."""
+        """Пустой список тем → LLMClient повторяет с уточнением."""
         llm = _make_llm([
-            json.dumps({"num_questions": 5, "topics": ["только одна"]}),
-            json.dumps({
-                "num_questions": 5,
-                "topics": ["тема 1", "тема 2", "тема 3", "тема 4", "тема 5"],
-            }),
+            json.dumps({"topics": []}),
+            _grouped(("тема 1", 3), ("тема 2", 2)),
         ])
-        plan = await plan_test(llm, digest="текст материала")
+        plan = await plan_test(llm, digest="текст материала", num_questions=5)
         assert plan.num_questions == 5
         assert len(llm.requests) == 2
         assert "предыдущий ответ был невалидным" in llm.requests[1]["system"]
 
     @pytest.mark.asyncio
     async def test_raises_after_retries(self):
-        """Все ответы невалидны → RuntimeError, а не тест на 5 вопросов «на глаз»."""
-        bad = json.dumps({"num_questions": 5, "topics": ["одна"]})
+        """Все ответы невалидны → RuntimeError, а не план «на глаз»."""
+        bad = json.dumps({"topics": []})
         llm = _make_llm([bad, bad, bad])
         with pytest.raises(RuntimeError, match="chat_json failed"):
-            await plan_test(llm, digest="текст материала")
+            await plan_test(llm, digest="текст материала", num_questions=5)
 
     @pytest.mark.asyncio
     async def test_planner_does_not_write_questions(self):
-        """Планировщик не генерирует вопросы — только считает и называет темы."""
-        llm = _make_llm([json.dumps({"num_questions": 2, "topics": ["тема 1", "тема 2"]})])
-        await plan_test(llm, digest="текст материала")
+        """Планировщик не генерирует вопросы — только называет темы."""
+        llm = _make_llm([_grouped(("тема 1", 1), ("тема 2", 1))])
+        await plan_test(llm, digest="текст материала", num_questions=2)
         assert "НЕ писать вопросы" in llm.requests[0]["system"]
 
 
 # ============================================================================
-#  Границы размера: 1..30, размер = число фактов
+#  Схема ответа: только темы
 # ============================================================================
 
-class TestQuestionCountBounds:
-    """Размер = число проверяемых фактов, жёсткие границы 1..30.
+class TestPlanSchema:
+    """Схема планировщика — только `topics`, никакого `num_questions`."""
 
-    Backend в выборе размера не участвует, добивать число выдуманными
-    фактами нельзя.
-    """
-
-    def test_plan_schema_has_no_cap_parameter(self):
-        """Схема строится без потолка — границы жёстко 1..30."""
+    def test_schema_has_no_num_questions_property(self):
         schema = _plan_schema()
-        assert schema["properties"]["num_questions"]["minimum"] == MIN_QUESTIONS
-        assert schema["properties"]["num_questions"]["maximum"] == MAX_QUESTIONS
-        assert schema["properties"]["topics"]["maxItems"] == MAX_QUESTIONS
-        assert schema["properties"]["topics"]["minItems"] == 1
-        assert schema["additionalProperties"] is False
-        assert schema["required"] == ["num_questions", "topics"]
+        assert "num_questions" not in schema["properties"]
 
-    def test_plan_schema_equals_module_constant(self):
+    def test_schema_requires_only_topics(self):
+        schema = _plan_schema()
+        assert schema["required"] == ["topics"]
+        assert schema["additionalProperties"] is False
+
+    def test_topics_bounds_match_contract(self):
+        schema = _plan_schema()
+        assert schema["properties"]["topics"]["minItems"] == 1
+        assert schema["properties"]["topics"]["maxItems"] == MAX_QUESTIONS
+
+    def test_schema_equals_module_constant(self):
         assert PLAN_SCHEMA == _plan_schema()
 
-    def test_from_dict_clamps_above_maximum(self):
-        """Модель ответила больше 30 — обрезаем по границам, не падаем."""
-        plan = TestPlan.from_dict(
-            {"num_questions": 40, "topics": ["т"] * 40},
-        )
-        assert plan.num_questions == MAX_QUESTIONS
-        assert len(plan.topics) == MAX_QUESTIONS
-
-    def test_from_dict_keeps_small_count(self):
-        """Фактов 3 — возвращаем 3, добивать нельзя."""
-        plan = TestPlan.from_dict(
-            {"num_questions": 3, "topics": ["а", "б", "в"]},
-        )
-        assert plan.num_questions == 3
-        assert len(plan.topics) == 3
-
     @pytest.mark.asyncio
-    async def test_thirty_facts_give_thirty_questions(self):
-        """«Если материалы позволяют — делаем 30»: фактов 30 → ровно 30."""
-        llm = _make_llm([json.dumps({
-            "num_questions": MAX_QUESTIONS,
-            "topics": ["т"] * MAX_QUESTIONS,
-        })])
-        plan = await plan_test(llm, digest="текст материала")
-        assert plan.num_questions == MAX_QUESTIONS
-        assert len(plan.topics) == MAX_QUESTIONS
-
-    @pytest.mark.asyncio
-    async def test_few_facts_give_few_questions(self):
-        """Фактов 3 — план на 3 вопроса, а не на 30."""
-        llm = _make_llm([json.dumps({
-            "num_questions": 3,
-            "topics": ["а", "б", "в"],
-        })])
-        plan = await plan_test(llm, digest="текст материала")
-        assert plan.num_questions == 3
-        assert len(plan.topics) == 3
-
-    @pytest.mark.asyncio
-    async def test_schema_sent_to_provider_has_hard_bounds(self):
-        """Провайдер получает схему с границами 1..30 — потолка от backend нет."""
-        llm = _make_llm([json.dumps({"num_questions": 1, "topics": ["тема"]})])
-        await plan_test(llm, digest="текст материала")
+    async def test_schema_sent_to_provider_has_no_size_field(self):
+        """Провайдер получает схему без поля размера — потолка от backend нет."""
+        llm = _make_llm([_grouped(("тема", 1))])
+        await plan_test(llm, digest="текст материала", num_questions=1)
         schema = llm.requests[0]["schema"]
-        assert schema["properties"]["num_questions"]["maximum"] == MAX_QUESTIONS
+        assert "num_questions" not in schema["properties"]
         assert schema["properties"]["topics"]["maxItems"] == MAX_QUESTIONS
 
-    @pytest.mark.asyncio
-    async def test_prompt_says_thirty_is_allowed(self):
-        """Промпт обязан разрешать 30: иначе модель уходит в «безопасные» 10."""
-        llm = _make_llm([json.dumps({"num_questions": 1, "topics": ["тема"]})])
-        await plan_test(llm, digest="текст материала")
-        system = llm.requests[0]["system"]
-        assert "Если фактов 40 — верни 30" in system
-        assert "Добивать число выдуманными фактами нельзя" in system
+
+# ============================================================================
+#  Промпт планировщика
+# ============================================================================
+
+class TestPlannerPrompt:
+    """Промпт просит ТЕМЫ для заданного N, а не «посчитай факты»."""
 
     @pytest.mark.asyncio
-    async def test_plan_larger_than_max_is_clamped(self):
-        """Границы режут и сам ответ модели, а не только схему."""
-        llm = _make_llm([json.dumps({
-            "num_questions": 45,
-            "topics": ["т"] * 45,
-        })])
-        plan = await plan_test(llm, digest="текст материала")
-        assert plan.num_questions == MAX_QUESTIONS
-        assert len(plan.topics) == MAX_QUESTIONS
+    async def test_prompt_contains_required_number(self):
+        llm = _make_llm([_grouped(("тема", 12))])
+        await plan_test(llm, digest="текст материала", num_questions=12)
+        system = llm.requests[0]["system"]
+        assert "12" in system
+        assert "из 12 вопросов" in system
+
+    @pytest.mark.asyncio
+    async def test_prompt_has_no_old_facts_phrases(self):
+        """Старых фраз про «посчитай факты» и «фактов 40 — верни 30» в
+        промпте больше нет: размер считает код."""
+        llm = _make_llm([_grouped(("тема", 1))])
+        await plan_test(llm, digest="текст материала", num_questions=1)
+        system = llm.requests[0]["system"]
+        assert "Если фактов 40 — верни 30" not in system
+        assert "посчитай факты" not in system.lower()
+        assert "Добивать число выдуманными фактами нельзя" not in system
+
+    @pytest.mark.asyncio
+    async def test_prompt_does_not_ask_to_count_facts(self):
+        llm = _make_llm([_grouped(("тема", 1))])
+        await plan_test(llm, digest="текст материала", num_questions=1)
+        system = llm.requests[0]["system"]
+        assert "факт" not in system.lower()
+
+    @pytest.mark.asyncio
+    async def test_prompt_describes_grouped_topics(self):
+        """Промпт объясняет формат: темы с количеством вопросов."""
+        llm = _make_llm([_grouped(("тема", 1))])
+        await plan_test(llm, digest="текст материала", num_questions=1)
+        system = llm.requests[0]["system"]
+        assert "count" in system
+        assert "3-4 вопроса" in system
+        assert "объедини" in system
+        assert '"topics": [{"topic"' in system
+
+    @pytest.mark.asyncio
+    async def test_prompt_says_planner_does_not_choose_size(self):
+        """Планировщик прямо говорит: размер задан, выбираем только темы."""
+        llm = _make_llm([_grouped(("тема", 1))])
+        await plan_test(llm, digest="текст материала", num_questions=1)
+        system = llm.requests[0]["system"]
+        assert "НЕ писать вопросы" in system
+        assert "из 1 вопросов" in system
 
 
 # ============================================================================
@@ -280,12 +363,11 @@ class TestGroupedTopics:
 
     def test_grouped_topics_expand_to_num_questions(self):
         plan = TestPlan.from_dict({
-            "num_questions": 7,
             "topics": [
                 {"topic": "Сортировка", "count": 4},
                 {"topic": "Хеш-таблицы", "count": 3},
             ],
-        })
+        }, 7)
         assert len(plan.topics) == 7
         assert plan.topics == [
             "Сортировка", "Сортировка", "Сортировка", "Сортировка",
@@ -295,12 +377,11 @@ class TestGroupedTopics:
     def test_thirty_questions_give_eight_topics_in_groups(self):
         """Заказчик: ~8 тем по 3-4 вопроса на 30 вопросов."""
         plan = TestPlan.from_dict({
-            "num_questions": 30,
             "topics": [
                 {"topic": f"тема {i}", "count": 4 if i < 6 else 3}
                 for i in range(8)
             ],
-        })
+        }, 30)
         assert len(plan.topics) == 30
         assert len(set(plan.topics)) == 8
         counts = {t: plan.topics.count(t) for t in set(plan.topics)}
@@ -309,14 +390,13 @@ class TestGroupedTopics:
         assert sorted(counts.values()) == [3, 3, 4, 4, 4, 4, 4, 4]
 
     def test_sum_not_equal_to_num_questions_is_normalised(self):
-        """Сумма count'ов не совпала с num_questions — план всё равно верный."""
+        """Сумма count'ов не совпала с числом вопросов — план всё равно верный."""
         plan = TestPlan.from_dict({
-            "num_questions": 10,
             "topics": [
                 {"topic": "А", "count": 4},
                 {"topic": "Б", "count": 4},
             ],
-        })
+        }, 10)
         assert len(plan.topics) == 10
         assert plan.topics.count("А") == 5
         assert plan.topics.count("Б") == 5
@@ -324,12 +404,11 @@ class TestGroupedTopics:
     def test_sum_greater_than_num_questions_is_normalised(self):
         """count'ов больше, чем вопросов, — лишнее срезается."""
         plan = TestPlan.from_dict({
-            "num_questions": 6,
             "topics": [
                 {"topic": "А", "count": 5},
                 {"topic": "Б", "count": 5},
             ],
-        })
+        }, 6)
         assert len(plan.topics) == 6
         assert plan.topics.count("А") == 3
         assert plan.topics.count("Б") == 3
@@ -338,12 +417,11 @@ class TestGroupedTopics:
     def test_invalid_count_does_not_break_plan(self, bad_count):
         """count = 0 или мусор — тема не ломает план: план всё равно на N вопросов."""
         plan = TestPlan.from_dict({
-            "num_questions": 4,
             "topics": [
                 {"topic": "А", "count": bad_count},
                 {"topic": "Б", "count": 2},
             ],
-        })
+        }, 4)
         assert len(plan.topics) == 4
         assert set(plan.topics) <= {"А", "Б"}
         assert "А" in plan.topics
@@ -351,14 +429,13 @@ class TestGroupedTopics:
     def test_topic_without_name_is_dropped(self):
         """Тема без названия (пустая или без поля topic) — отбрасывается."""
         plan = TestPlan.from_dict({
-            "num_questions": 3,
             "topics": [
                 {"topic": "", "count": 3},
                 {"count": 2},
                 {"topic": "   ", "count": 1},
                 {"topic": "Нормальная", "count": 3},
             ],
-        })
+        }, 3)
         assert len(plan.topics) == 3
         assert set(plan.topics) == {"Нормальная"}
 
@@ -369,13 +446,12 @@ class TestGroupedTopics:
         наибольших остатков даёт по 3 каждой (веса пропорциональны).
         """
         plan = TestPlan.from_dict({
-            "num_questions": 6,
             "topics": [
                 {"topic": "Сортировка", "count": 2},
                 {"topic": "Сортировка", "count": 2},
                 {"topic": "Стек", "count": 2},
             ],
-        })
+        }, 6)
         assert len(plan.topics) == 6
         assert set(plan.topics) == {"Сортировка", "Стек"}
         assert plan.topics.count("Сортировка") == 3
@@ -385,26 +461,18 @@ class TestGroupedTopics:
         """Не осталось ни одной темы — ValueError, как и на пустых темах."""
         with pytest.raises(ValueError, match="topics must not be empty"):
             TestPlan.from_dict({
-                "num_questions": 3,
                 "topics": [{"topic": "", "count": 3}],
-            })
-
-    def test_empty_topics_list_raises(self):
-        with pytest.raises(ValueError, match="topics must not be empty"):
-            TestPlan.from_dict({"num_questions": 3, "topics": []})
+            }, 3)
 
     def test_old_format_still_works(self):
         """Старый формат (список строк) работает как раньше — ровно N строк."""
-        plan = TestPlan.from_dict({
-            "num_questions": 3,
-            "topics": ["а", "б", "в"],
-        })
+        plan = TestPlan.from_dict({"topics": ["а", "б", "в"]}, 3)
         assert plan.topics == ["а", "б", "в"]
 
     def test_old_format_with_wrong_length_raises(self):
         """Старый формат с неверной длиной — по-прежнему ValueError."""
         with pytest.raises(ValueError, match="topics count"):
-            TestPlan.from_dict({"num_questions": 5, "topics": ["а", "б"]})
+            TestPlan.from_dict({"topics": ["а", "б"]}, 5)
 
     def test_schema_uses_grouped_topics(self):
         """Схема планировщика — новый формат: topics = массив объектов."""
@@ -416,32 +484,20 @@ class TestGroupedTopics:
         assert items["properties"]["topic"]["type"] == "string"
         assert items["properties"]["count"]["minimum"] == 1
         assert items["properties"]["count"]["maximum"] == MAX_QUESTIONS
-        assert schema["properties"]["topics"]["minItems"] == 1
-        assert schema["properties"]["topics"]["maxItems"] == MAX_QUESTIONS
 
     @pytest.mark.asyncio
     async def test_plan_test_accepts_grouped_topics(self):
         """Планировщик отдаёт новый формат — план собирается и разворачивается."""
-        llm = _make_llm([json.dumps({
-            "num_questions": 8,
-            "topics": [
-                {"topic": "тема 1", "count": 4},
-                {"topic": "тема 2", "count": 4},
-            ],
-        })])
-        plan = await plan_test(llm, digest="текст материала")
+        llm = _make_llm([_grouped(("тема 1", 4), ("тема 2", 4))])
+        plan = await plan_test(llm, digest="текст материала", num_questions=8)
         assert plan.num_questions == 8
         assert len(plan.topics) == 8
         assert plan.topics.count("тема 1") == 4
         assert plan.topics.count("тема 2") == 4
 
     @pytest.mark.asyncio
-    async def test_prompt_describes_grouped_topics(self):
-        """Промпт планировщика объясняет новый формат: темы с количеством."""
-        llm = _make_llm([json.dumps({"num_questions": 1, "topics": ["тема"]})])
-        await plan_test(llm, digest="текст материала")
-        system = llm.requests[0]["system"]
-        assert "count" in system
-        assert "3-4 вопроса" in system
-        assert "объедини" in system
-        assert '"topics": [{"topic"' in system
+    async def test_topics_expand_to_exactly_requested_size(self):
+        """Развёртка даёт ровно N вопросов — ни больше, ни меньше."""
+        llm = _make_llm([_grouped(("тема 1", 3), ("тема 2", 3), ("тема 3", 3))])
+        plan = await plan_test(llm, digest="текст материала", num_questions=9)
+        assert len(plan.topics) == 9
