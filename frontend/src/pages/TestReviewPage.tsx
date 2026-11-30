@@ -286,6 +286,18 @@ const TestReviewPage = () => {
               <li><i className="tq-dot tq-dot--current" />текущий</li>
             </ul>
 
+            <div style={{ display: 'flex', alignItems: 'center', gap: 12, margin: '0 0 12px' }}>
+              <span style={{ fontSize: 28, fontWeight: 700, lineHeight: 1 }}>
+                {review.grade != null ? review.grade : '—'}
+              </span>
+              <span style={{ fontSize: 13, color: '#707071' }}>
+                Оценка за попытку
+                {review.scorePct != null
+                  ? ` · ${Math.round(review.scorePct * (review.scorePct <= 1 ? 100 : 1))}% верных`
+                  : ''}
+              </span>
+            </div>
+
             <p className="tq-counter">Верно: {correctCount} из {total}</p>
 
             <div className="tq-nav-actions">
