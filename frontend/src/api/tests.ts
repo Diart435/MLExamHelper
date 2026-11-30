@@ -65,6 +65,8 @@ export interface ReviewData {
   id: string;
   title: string;
   courseName: string;
+  grade: number | null;
+  scorePct: number | null;
   questions: ReviewQuestion[];
 }
 
@@ -249,8 +251,9 @@ function toReview(attempt: BackendAttempt, test: TestData): ReviewData {
     id: attempt.attemptId,
     title: test.title,
     courseName: test.courseName,
+    grade: attempt.grade,
+    scorePct: attempt.scorePct,
     questions: test.questions.map((q) => {
-      // Если на вопрос не ответили, строки ответа нет: ни ответа, ни эталона
       const a = byQuestion.get(q.id);
       const correct = decodeCorrect(q, a?.correctAnswer ?? null);
       return {
