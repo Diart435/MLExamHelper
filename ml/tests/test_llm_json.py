@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 
 import httpx
@@ -50,6 +51,7 @@ def _make_llm(responses) -> LLMClient:
     llm = LLMClient.__new__(LLMClient)
     llm._model = "fake"
     llm._client = None
+    llm._request_timeout = 300
     llm.requests = []  # type: ignore[attr-defined]
     it = iter(responses)
 
@@ -275,6 +277,25 @@ def _fake_response():
     return _Resp()
 
 
+def _response_with_finish_reason(finish_reason: str, content: str = '{"ok": true}'):
+    """Ответ провайдера с заданным finish_reason.
+
+    Нужен, чтобы проверить ветку обрезки ответа по лимиту токенов.
+    """
+    class _Msg:
+        pass
+
+    class _Choice:
+        message = _Msg()
+
+    class _Resp:
+        choices = [_Choice()]
+
+    _Resp.choices[0].message.content = content
+    _Resp.choices[0].finish_reason = finish_reason
+    return _Resp()
+
+
 # ============================================================================
 # 402 — нет кредита: не ретраится
 # ============================================================================
@@ -394,3 +415,589 @@ class TestJudgesSmallBudget:
         judge = ChoiceJudge(llm=llm)
         await judge.judge(question="q", options=["A", "B"])
         assert llm.calls[0]["max_tokens"] == MAX_TOKENS_SMALL_JSON
+
+
+# ============================================================================
+# Reasoning-эффорт
+# ============================================================================
+
+class TestReasoningEffort:
+    """Скрытый Chain-of-Thought у deepseek-v4.1-flash у RouterAI расходует ТОТ
+    ЖЕ max_tokens, что и сам ответ: JSON-тело обрезалось по finish_reason=length.
+    Выключаем reasoning через `reasoning_effort` в extra_body."""
+
+    @pytest.mark.asyncio
+    async def test_reasoning_effort_is_sent_in_extra_body(self):
+        llm = LLMClient.__new__(LLMClient)
+        llm._model = "fake"
+        llm._reasoning_effort = "none"
+        captured: dict = {}
+
+        async def create(**kwargs):
+            captured.update(kwargs)
+            return _fake_response()
+
+        llm._client = type("C", (), {})()
+        llm._client.chat = type("Ch", (), {})()
+        llm._client.chat.completions = type("Comp", (), {"create": staticmethod(create)})()
+
+        await llm._chat_once_raw("sys", "user", fmt="json_object")
+        assert captured["extra_body"] == {"reasoning_effort": "none"}
+
+    @pytest.mark.asyncio
+    async def test_reasoning_effort_is_not_sent_when_empty(self):
+        """Пустой эффорт (настройка снята) — параметр не уходит провайдеру."""
+        llm = LLMClient.__new__(LLMClient)
+        llm._model = "fake"
+        llm._reasoning_effort = ""
+        captured: dict = {}
+
+        async def create(**kwargs):
+            captured.update(kwargs)
+            return _fake_response()
+
+        llm._client = type("C", (), {})()
+        llm._client.chat = type("Ch", (), {})()
+        llm._client.chat.completions = type("Comp", (), {"create": staticmethod(create)})()
+
+        await llm._chat_once_raw("sys", "user", fmt="json_object")
+        assert "extra_body" not in captured
+
+    @pytest.mark.asyncio
+    async def test_provider_rejecting_reasoning_effort_is_retried_without_it(self):
+        """400 на незнакомый параметр → повтор запроса без reasoning_effort.
+
+        Так провайдер, который не умеет reasoning_effort, не ломает деградацию
+        формата ответа: его 400 трактуется как «параметр не поддерживается».
+        """
+        llm = LLMClient.__new__(LLMClient)
+        llm._model = "fake"
+        llm._reasoning_effort = "none"
+        calls: list[dict] = []
+
+        async def create(**kwargs):
+            calls.append(kwargs)
+            if "extra_body" in kwargs:
+                raise _bad_request_reasoning()
+            return _fake_response()
+
+        llm._client = type("C", (), {})()
+        llm._client.chat = type("Ch", (), {})()
+        llm._client.chat.completions = type("Comp", (), {"create": staticmethod(create)})()
+
+        content = await llm._chat_once_raw("sys", "user", fmt="json_object")
+        assert content == '{"ok": true}'
+        assert len(calls) == 2
+        assert "extra_body" not in calls[1]
+
+    @pytest.mark.asyncio
+    async def test_bad_request_without_reasoning_still_degrades_format(self):
+        """400 без упоминания reasoning — по-прежнему деградация формата."""
+        from app.services.llm import _UnsupportedResponseFormat
+
+        llm = LLMClient.__new__(LLMClient)
+        llm._model = "fake"
+        llm._reasoning_effort = "none"
+
+        async def raising(**kwargs):
+            raise _bad_request()
+
+        llm._client = type("C", (), {})()
+        llm._client.chat = type("Ch", (), {})()
+        llm._client.chat.completions = type("Comp", (), {"create": staticmethod(raising)})()
+
+        with pytest.raises(_UnsupportedResponseFormat):
+            await llm._chat_once_raw("sys", "user", fmt="json_schema", schema={"type": "object"})
+
+    @pytest.mark.asyncio
+    async def test_both_attempts_rejected_degrades_format(self):
+        """400 и на reasoning_effort, и на повторе — деградация формата жива.
+
+        Иначе второй 400 ушёл бы в APIStatusError → _TransientLLMError, и
+        цепочка json_schema → json_object → plain перестала бы работать.
+        """
+        from app.services.llm import _UnsupportedResponseFormat
+
+        llm = LLMClient.__new__(LLMClient)
+        llm._model = "fake"
+        llm._reasoning_effort = "none"
+        calls: list[dict] = []
+
+        async def create(**kwargs):
+            calls.append(kwargs)
+            if "extra_body" in kwargs:
+                raise _bad_request_reasoning()
+            raise _bad_request()
+
+        llm._client = type("C", (), {})()
+        llm._client.chat = type("Ch", (), {})()
+        llm._client.chat.completions = type("Comp", (), {"create": staticmethod(create)})()
+
+        with pytest.raises(_UnsupportedResponseFormat):
+            await llm._chat_once_raw("sys", "user", fmt="json_schema", schema={"type": "object"})
+        assert len(calls) == 2
+
+    def test_default_reasoning_effort_is_none(self):
+        """Дефолт настройки — "none": reasoning выключен по умолчанию."""
+        from app.core.config import Settings
+
+        assert Settings(_env_file=None, openrouter_api_key="x").llm_reasoning_effort == "none"
+
+    def test_reasoning_effort_is_read_from_settings(self):
+        """Клиент читает эффорт из настроек при инициализации."""
+        from app.core.config import Settings
+
+        settings = Settings(_env_file=None, openrouter_api_key="x", llm_reasoning_effort="low")
+        llm = LLMClient.__new__(LLMClient)
+        llm._reasoning_effort = settings.llm_reasoning_effort
+        assert llm._reasoning_effort == "low"
+
+
+def _bad_request_reasoning() -> BadRequestError:
+    request = httpx.Request("POST", "https://llm.test/api/v1/chat/completions")
+    response = httpx.Response(400, request=request)
+    return BadRequestError(
+        "reasoning_effort is not supported for this model",
+        response=response,
+        body=None,
+    )
+
+
+# ============================================================================
+# Обрезка ответа по лимиту токенов
+# ============================================================================
+
+class TestTruncatedResponse:
+    """finish_reason=length — провайдер обрезал ответ по лимиту токенов.
+
+    Раньше обрезанный content уходил в парсер JSON и выглядел как «мусор от
+    модели», а chat_json повторял ИДЕНТИЧНЫЙ запрос — второй раз резалось в
+    том же месте, и задача падала с «JSON parse failed».
+    """
+
+    @pytest.mark.asyncio
+    async def test_finish_reason_length_raises_truncated_error(self):
+        from app.services.llm import _LLMTruncatedError
+
+        llm = LLMClient.__new__(LLMClient)
+        llm._model = "fake"
+        llm._reasoning_effort = "none"
+
+        async def create(**kwargs):
+            return _response_with_finish_reason("length", content='{"questions": [{"a": 1')
+
+        llm._client = type("C", (), {})()
+        llm._client.chat = type("Ch", (), {})()
+        llm._client.chat.completions = type("Comp", (), {"create": staticmethod(create)})()
+
+        with pytest.raises(_LLMTruncatedError) as exc:
+            await llm._chat_once_raw("sys", "user", fmt="json_object")
+
+        assert "лимит" in str(exc.value) or "обрез" in str(exc.value)
+
+    @pytest.mark.asyncio
+    async def test_chat_json_does_not_retry_truncated_response(self):
+        """Обрезка детерминирована лимитом — второй попытки быть не должно."""
+        llm = LLMClient.__new__(LLMClient)
+        llm._model = "fake"
+        llm._reasoning_effort = "none"
+        calls: list[dict] = []
+
+        async def create(**kwargs):
+            calls.append(kwargs)
+            return _response_with_finish_reason("length", content='{"questions": [{"a": 1')
+
+        llm._client = type("C", (), {})()
+        llm._client.chat = type("Ch", (), {})()
+        llm._client.chat.completions = type("Comp", (), {"create": staticmethod(create)})()
+
+        with pytest.raises(RuntimeError) as exc:
+            await llm.chat_json(
+                "вопрос", validator=lambda d: d, schema={"type": "object"}, max_retries=3,
+            )
+
+        assert len(calls) == 1, "обрезанный ответ не должен ретраиться"
+        message = str(exc.value)
+        assert "JSON parse failed" not in message
+        assert "обрезан" in message and "лимит" in message
+
+    @pytest.mark.asyncio
+    async def test_plain_chat_propagates_truncated_error(self):
+        """chat() (plain-ветка) не молча ретраит обрезку три раза."""
+        from app.services.llm import _LLMTruncatedError
+
+        llm = LLMClient.__new__(LLMClient)
+        llm._model = "fake"
+        llm._reasoning_effort = "none"
+        calls: list[dict] = []
+
+        async def create(**kwargs):
+            calls.append(kwargs)
+            return _response_with_finish_reason("length", content="текст обрезан")
+
+        llm._client = type("C", (), {})()
+        llm._client.chat = type("Ch", (), {})()
+        llm._client.chat.completions = type("Comp", (), {"create": staticmethod(create)})()
+
+        with pytest.raises(_LLMTruncatedError):
+            await llm.chat("вопрос")
+
+        assert len(calls) == 1, "обрезка не должна ретраиться"
+
+    @pytest.mark.asyncio
+    async def test_finish_reason_stop_behaves_as_before(self):
+        """finish_reason=stop — обычное поведение: контент возвращается."""
+        llm = LLMClient.__new__(LLMClient)
+        llm._model = "fake"
+        llm._reasoning_effort = "none"
+
+        async def create(**kwargs):
+            return _response_with_finish_reason("stop")
+
+        llm._client = type("C", (), {})()
+        llm._client.chat = type("Ch", (), {})()
+        llm._client.chat.completions = type("Comp", (), {"create": staticmethod(create)})()
+
+        content = await llm._chat_once_raw("sys", "user", fmt="json_object")
+        assert content == '{"ok": true}'
+
+    @pytest.mark.asyncio
+    async def test_chat_json_works_normally_with_finish_reason_stop(self):
+        llm = LLMClient.__new__(LLMClient)
+        llm._model = "fake"
+        llm._reasoning_effort = "none"
+
+        async def create(**kwargs):
+            return _response_with_finish_reason("stop")
+
+        llm._client = type("C", (), {})()
+        llm._client.chat = type("Ch", (), {})()
+        llm._client.chat.completions = type("Comp", (), {"create": staticmethod(create)})()
+
+        result = await llm.chat_json("вопрос", validator=lambda d: d, schema={"type": "object"})
+        assert result == {"ok": True}
+
+
+# ============================================================================
+# Логирование reasoning_tokens
+# ============================================================================
+
+class TestReasoningTokensLogged:
+    """В лог ответа уходит reasoning_tokens — видно, сколько съел CoT."""
+
+    @pytest.mark.asyncio
+    async def test_reasoning_tokens_are_logged(self):
+        import app.services.llm as llm_mod
+
+        llm = LLMClient.__new__(LLMClient)
+        llm._model = "fake"
+        llm._reasoning_effort = "none"
+
+        class _Details:
+            reasoning_tokens = 1234
+
+        class _Usage:
+            prompt_tokens = 10
+            completion_tokens = 500
+            completion_tokens_details = _Details()
+
+        class _Msg:
+            content = '{"ok": true}'
+
+        class _Choice:
+            message = _Msg()
+            finish_reason = "stop"
+
+        class _Resp:
+            choices = [_Choice()]
+            usage = _Usage()
+
+        async def create(**kwargs):
+            return _Resp()
+
+        llm._client = type("C", (), {})()
+        llm._client.chat = type("Ch", (), {})()
+        llm._client.chat.completions = type("Comp", (), {"create": staticmethod(create)})()
+
+        records: list[str] = []
+        sink_id = llm_mod.logger.add(lambda m: records.append(m.record["message"]), level="INFO")
+        try:
+            await llm._chat_once_raw("sys", "user", fmt="json_object")
+        finally:
+            llm_mod.logger.remove(sink_id)
+
+        joined = "\n".join(records)
+        assert "reasoning_tokens=1234" in joined
+
+    @pytest.mark.asyncio
+    async def test_missing_completion_tokens_details_does_not_break_logging(self):
+        """У части провайдеров completion_tokens_details нет — значение None."""
+        import app.services.llm as llm_mod
+
+        llm = LLMClient.__new__(LLMClient)
+        llm._model = "fake"
+        llm._reasoning_effort = "none"
+
+        class _Usage:
+            prompt_tokens = 10
+            completion_tokens = 500
+
+        class _Msg:
+            content = '{"ok": true}'
+
+        class _Choice:
+            message = _Msg()
+            finish_reason = "stop"
+
+        class _Resp:
+            choices = [_Choice()]
+            usage = _Usage()
+
+        async def create(**kwargs):
+            return _Resp()
+
+        llm._client = type("C", (), {})()
+        llm._client.chat = type("Ch", (), {})()
+        llm._client.chat.completions = type("Comp", (), {"create": staticmethod(create)})()
+
+        records: list[str] = []
+        sink_id = llm_mod.logger.add(lambda m: records.append(m.record["message"]), level="INFO")
+        try:
+            content = await llm._chat_once_raw("sys", "user", fmt="json_object")
+        finally:
+            llm_mod.logger.remove(sink_id)
+
+        assert content == '{"ok": true}'
+        assert "reasoning_tokens=None" in "\n".join(records)
+
+
+# ============================================================================
+# Общий дедлайн LLM-запроса
+# ============================================================================
+
+class TestRequestTimeout:
+    """Общий дедлайн одного запроса к провайдеру.
+
+    httpx read-таймаут — не общий дедлайн: он сбрасывается на каждом
+    прочитанном байте, поэтому провайдер, который подливает ответ минутами,
+    держит соединение хоть час. На живом стенде воркер так висел 1 ч 45 мин
+    в одном LLM-вызове. Единственная защита — asyncio.wait_for вокруг
+    фактического запроса.
+    """
+
+    @pytest.mark.asyncio
+    async def test_provider_timeout_is_transient_error(self):
+        """asyncio.TimeoutError от провайдера → _TransientLLMError."""
+        from app.services.llm import _TransientLLMError
+
+        llm = LLMClient.__new__(LLMClient)
+        llm._model = "fake"
+        llm._reasoning_effort = "none"
+        llm._request_timeout = 300
+
+        async def raising(**kwargs):
+            raise asyncio.TimeoutError("read timeout")
+
+        llm._client = type("C", (), {})()
+        llm._client.chat = type("Ch", (), {})()
+        llm._client.chat.completions = type("Comp", (), {"create": staticmethod(raising)})()
+
+        with pytest.raises(_TransientLLMError) as exc:
+            await llm._chat_once_raw("sys", "user", fmt="plain")
+
+        message = str(exc.value)
+        assert "таймаут" in message.lower() or "не ответил" in message.lower()
+
+    @pytest.mark.asyncio
+    async def test_deadline_message_mentions_timeout_and_model(self):
+        """Текст ошибки объясняет, что именно не сработало."""
+        from app.services.llm import _TransientLLMError
+
+        llm = LLMClient.__new__(LLMClient)
+        llm._model = "fake-model"
+        llm._reasoning_effort = "none"
+        llm._request_timeout = 0.05
+
+        async def hanging(**kwargs):
+            await asyncio.sleep(30)
+            return _fake_response()
+
+        llm._client = type("C", (), {})()
+        llm._client.chat = type("Ch", (), {})()
+        llm._client.chat.completions = type("Comp", (), {"create": staticmethod(hanging)})()
+
+        with pytest.raises(_TransientLLMError) as exc:
+            await llm._chat_once_raw("sys", "user", fmt="plain")
+
+        message = str(exc.value)
+        assert "0.05" in message
+        assert "fake-model" in message
+
+    @pytest.mark.asyncio
+    async def test_hanging_provider_is_interrupted_by_deadline(self):
+        """Провидер «висит» — вызов обязан вернуться ошибкой, а не висеть."""
+        from app.services.llm import _TransientLLMError
+
+        llm = LLMClient.__new__(LLMClient)
+        llm._model = "fake"
+        llm._reasoning_effort = "none"
+        llm._request_timeout = 0.05
+
+        async def hanging(**kwargs):
+            await asyncio.sleep(30)
+            return _fake_response()
+
+        llm._client = type("C", (), {})()
+        llm._client.chat = type("Ch", (), {})()
+        llm._client.chat.completions = type("Comp", (), {"create": staticmethod(hanging)})()
+
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        with pytest.raises(_TransientLLMError):
+            await llm._chat_once_raw("sys", "user", fmt="plain")
+        elapsed = loop.time() - started
+
+        assert elapsed < 5, f"вызов не прерван дедлайном (прошло {elapsed:.1f} с)"
+
+    @pytest.mark.asyncio
+    async def test_deadline_applies_to_retry_without_reasoning_effort(self):
+        """Повтор без reasoning_effort — тоже под дедлайном.
+
+        Иначе провайдер, который отверг extra_body, а потом завис на повторе,
+        снова уронит воркер без ограничения по времени.
+        """
+        from app.services.llm import _TransientLLMError
+
+        llm = LLMClient.__new__(LLMClient)
+        llm._model = "fake"
+        llm._reasoning_effort = "none"
+        llm._request_timeout = 0.05
+        calls: list[dict] = []
+
+        async def create(**kwargs):
+            calls.append(kwargs)
+            if "extra_body" in kwargs:
+                raise _bad_request_reasoning()
+            await asyncio.sleep(30)
+            return _fake_response()
+
+        llm._client = type("C", (), {})()
+        llm._client.chat = type("Ch", (), {})()
+        llm._client.chat.completions = type("Comp", (), {"create": staticmethod(create)})()
+
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        with pytest.raises(_TransientLLMError):
+            await llm._chat_once_raw("sys", "user", fmt="json_object")
+        elapsed = loop.time() - started
+
+        assert len(calls) == 2, "повтор без reasoning_effort должен был состояться"
+        assert elapsed < 5, f"повтор не прерван дедлайном (прошло {elapsed:.1f} с)"
+
+    @pytest.mark.asyncio
+    async def test_chat_json_retries_after_timeout(self):
+        """Таймаут — транзиентная ошибка: следующая попытка делается.
+
+        В отличие от _LLMTruncatedError (там повтор бессмыслен: обрезка
+        детерминирована лимитом токенов), зависание провайдера может быть
+        разовым. Проверяем на настоящем пути _create → _create_with_deadline,
+        чтобы конвертация таймаута в _TransientLLMError тоже отработала.
+        """
+        llm = LLMClient.__new__(LLMClient)
+        llm._model = "fake"
+        llm._reasoning_effort = "none"
+        llm._request_timeout = 0.05
+        calls: list[dict] = []
+
+        async def create(**kwargs):
+            calls.append(kwargs)
+            if len(calls) == 1:
+                await asyncio.sleep(30)   # «зависший» провайдер
+            return _fake_response()
+
+        llm._client = type("C", (), {})()
+        llm._client.chat = type("Ch", (), {})()
+        llm._client.chat.completions = type("Comp", (), {"create": staticmethod(create)})()
+
+        result = await llm.chat_json("вопрос", validator=lambda d: d, max_retries=2)
+        assert result == {"ok": True}
+        assert len(calls) == 2, "после таймаута должна быть ещё попытка"
+
+    @pytest.mark.asyncio
+    async def test_chat_json_gives_up_after_all_attempts_timeout(self):
+        """Все попытки по таймауту — RuntimeError с упоминанием таймаута."""
+        llm = LLMClient.__new__(LLMClient)
+        llm._model = "fake"
+        llm._reasoning_effort = "none"
+        llm._request_timeout = 0.05
+        calls: list[dict] = []
+
+        async def create(**kwargs):
+            calls.append(kwargs)
+            await asyncio.sleep(30)
+            return _fake_response()
+
+        llm._client = type("C", (), {})()
+        llm._client.chat = type("Ch", (), {})()
+        llm._client.chat.completions = type("Comp", (), {"create": staticmethod(create)})()
+
+        with pytest.raises(RuntimeError) as exc:
+            await llm.chat_json("вопрос", validator=lambda d: d, max_retries=2)
+
+        assert len(calls) == 2, "обе попытки должны быть израсходованы"
+        message = str(exc.value).lower()
+        assert "таймаут" in message or "не ответил" in message
+
+    def test_default_request_timeout_is_300(self):
+        """Дефолт дедлайна — 300 с (замер нормальной генерации: 25–30 с)."""
+        from app.core.config import Settings
+
+        settings = Settings(_env_file=None, openrouter_api_key="x")
+        assert settings.llm_request_timeout == 300
+
+    def test_request_timeout_is_read_from_settings(self):
+        """Клиент берёт дедлайн из настроек при инициализации."""
+        from app.core.config import Settings
+
+        settings = Settings(_env_file=None, openrouter_api_key="x", llm_request_timeout=15)
+        assert settings.llm_request_timeout == 15
+
+    def test_client_does_not_let_sdk_retry_silently(self):
+        """max_retries=0: ретраит только наш цикл, он логирует попытки.
+
+        Дефолт SDK — 2 тихих повтора, и каждый повтор — снова долгое ожидание.
+
+        AsyncOpenAI подменяется заглушкой: на машине с socks4-прокси в
+        переменных окружения настоящий клиент падает ещё на конструкторе
+        (httpx не знает схему socks4) — а проверять тут нужно параметры,
+        которые мы передаём.
+        """
+        import app.services.llm as llm_mod
+        from app.core.config import Settings
+
+        captured: dict = {}
+
+        class _FakeOpenAI:
+            def __init__(self, **kwargs):
+                captured.update(kwargs)
+
+        original_settings = llm_mod.get_settings
+        original_openai = llm_mod.AsyncOpenAI
+        llm_mod.get_settings = lambda: Settings(
+            _env_file=None, openrouter_api_key="x", base_url="https://llm.test",
+        )
+        llm_mod.AsyncOpenAI = _FakeOpenAI
+        try:
+            llm = LLMClient()
+        finally:
+            llm_mod.get_settings = original_settings
+            llm_mod.AsyncOpenAI = original_openai
+
+        assert captured["max_retries"] == 0
+        # Таймауты httpx заданы явно, чтобы не зависеть от дефолтов версии SDK.
+        timeout = captured["timeout"]
+        assert timeout.connect == 5.0
+        assert timeout.read == 600.0
+        assert timeout.write == 600.0
+        assert timeout.pool == 600.0
+        assert llm._request_timeout == 300

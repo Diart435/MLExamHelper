@@ -168,6 +168,14 @@ services:
       # бюджет max_tokens, который судье достаётся.
       LLM_AS_A_JUDGE: ${LLM_AS_A_JUDGE:-}
       EMBED_MODEL: ${EMBED_MODEL:-openai/text-embedding-3-small}
+      # Reasoning-эффорт модели: "none" выключает скрытый Chain-of-Thought,
+      # который у deepseek-v4.1-flash расходует тот же max_tokens, что и сам
+      # ответ — из-за этого JSON-тело обрезалось по finish_reason=length.
+      LLM_REASONING_EFFORT: ${LLM_REASONING_EFFORT-none}
+      # Общий дедлайн одного LLM-запроса, секунд. Read-таймаут httpx сбрасывается
+      # на каждом прочитанном байте и суммарно запрос не ограничивает — без
+      # этого дедлайна провайдер может держать соединение часами, и воркер встаёт.
+      LLM_REQUEST_TIMEOUT: ${LLM_REQUEST_TIMEOUT:-300}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
 
       # В образе нет ffmpeg/faster-whisper: аудио и видео должны падать явно.

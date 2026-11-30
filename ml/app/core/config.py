@@ -19,6 +19,20 @@ class Settings(BaseSettings):
     embed_model: str = "openai/text-embedding-3-small"
     base_url: str = "https://routerai.ru/api/v1"
 
+    # Reasoning-эффорт модели: "none" | "low" | "medium" | "high".
+    # "none" выключает скрытый Chain-of-Thought, который у deepseek-v4.1-flash
+    # у RouterAI расходует тот же max_tokens, что и сам ответ: из-за него
+    # JSON-тело обрезалось по finish_reason=length. Дефолт "none" — по замеру:
+    # completion_tokens 12356 → 4136, время 67.6 c → 19.1 c, JSON валиден.
+    llm_reasoning_effort: str = "none"
+
+    # Общий дедлайн одного LLM-запроса, в секундах. Не путать с read-таймаутом
+    # httpx: тот сбрасывается на каждом прочитанном байте, и при медленном
+    # провайдере запрос может висеть бесконечно (ловили 1 ч 45 мин).
+    # По замеру нормальная генерация 24 вопросов занимает 25–30 с, с
+    # reasoning — до 90 с; 300 с — запас с большим краем.
+    llm_request_timeout: int = 300
+
     # Модель LLM-судьи (open_answer и choice). Пусто → судья работает на
     # общей LLM_MODEL, как раньше.
     # Имя переменной задано с дефисом (LLM-AS-A-JUDGE), но дефис невозможен
