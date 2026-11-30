@@ -310,10 +310,21 @@ export const draftStore = {
 
 /* ===================== API ===================== */
 
-const fetchRows = async (params: Record<string, string | number> = {}): Promise<BackendTestRow[]> =>
-  (await apiClient.get<BackendPage<BackendTestRow>>('/tests', {
-    params: { page: 0, size: 100, sort: 'createdAt,desc', ...params },
-  })).data.content;
+const fetchRows = async (params: Record<string, string | number> = {}): Promise<BackendTestRow[]> => {
+  const PAGE_SIZE = 100;
+  const all: BackendTestRow[] = [];
+  let page = 0;
+  while (page < 1000) { 
+    const res = await apiClient.get<BackendPage<BackendTestRow>>('/tests', {
+      params: { page, size: PAGE_SIZE, sort: 'createdAt,desc', ...params },
+    });
+    const rows = res.data.content ?? [];
+    all.push(...rows);
+    if (rows.length < PAGE_SIZE) break; 
+    page += 1;
+  }
+  return all;
+};
 
 export const testsApi = {
   /** GET /api/tests (+ фильтр по курсу, если бэкенд не отдаёт courseId). */
