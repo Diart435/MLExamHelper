@@ -47,18 +47,33 @@ const MAX_FILE_SIZE = 50 * 1024 * 1024;
 const ALL_COURSES = ''; // пустая строка = «Все курсы»
 
 /* ===================== АГРЕГАЦИЯ «ВСЕ КУРСЫ» ===================== */
-/* ← ДОБАВЛЕНО: бэкенд требует courseId, поэтому для режима «Все курсы»
-   собираем материалы по каждому курсу на клиенте и кэшируем результат. */
 
-let allMaterialsCache: { items: MaterialResponse[]; ts: number } | null = null;
+type AllMaterialsCache = {
+  items: MaterialResponse[];
+  ts: number;
+  ownerToken: string | null; // ← владелец кэша
+};
+
+let allMaterialsCache: AllMaterialsCache | null = null;
 const ALL_CACHE_TTL = 15_000;
 
 const invalidateAllMaterialsCache = () => {
   allMaterialsCache = null;
 };
 
+// слушаем смены сессии от store (CustomEvent — чтобы не тянуть циклический импорт)
+if (typeof window !== 'undefined') {
+  window.addEventListener('auth:session-changed', invalidateAllMaterialsCache);
+}
+
 const fetchAllMaterials = async (): Promise<MaterialResponse[]> => {
-  if (allMaterialsCache && Date.now() - allMaterialsCache.ts < ALL_CACHE_TTL) {
+  const ownerToken = localStorage.getItem('accessToken'); // фиксируем владельца на старте
+
+  if (
+    allMaterialsCache &&
+    allMaterialsCache.ownerToken === ownerToken && // чужой кэш = промах
+    Date.now() - allMaterialsCache.ts < ALL_CACHE_TTL
+  ) {
     return allMaterialsCache.items;
   }
 
@@ -70,7 +85,6 @@ const fetchAllMaterials = async (): Promise<MaterialResponse[]> => {
       const acc: MaterialResponse[] = [];
       try {
         let p = 0;
-        // тянем все страницы курса, чтобы не потерять материалы сверх лимита
         while (p < 50) {
           const res = await apiClient.get<MaterialPage>('/materials', {
             params: {
@@ -97,7 +111,10 @@ const fetchAllMaterials = async (): Promise<MaterialResponse[]> => {
     (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
   );
 
-  allMaterialsCache = { items, ts: Date.now() };
+  // guard: пока шла агрегация, сессия могла смениться — чужой результат не пишем
+  if (localStorage.getItem('accessToken') === ownerToken) {
+    allMaterialsCache = { items, ts: Date.now(), ownerToken };
+  }
   return items;
 };
 
