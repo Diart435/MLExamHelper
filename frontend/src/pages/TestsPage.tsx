@@ -251,6 +251,13 @@ const TestsPage = () => {
           <div className="table-body">
             {loading ? (
               <div className="empty-state">Загрузка тестов…</div>
+            ) : error ? (
+              <div className="empty-state" style={{ color: '#e64646' }}>
+                <p>{error}</p>
+                <button onClick={() => loadTests()} className="btn-create-test" style={{ marginTop: '10px' }}>
+                  Повторить
+                </button>
+              </div>
             ) : filteredTests.length === 0 ? (
               <div className="empty-state">Тесты не найдены</div>
             ) : (
