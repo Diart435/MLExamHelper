@@ -38,6 +38,7 @@ export const useAuthStore = create<AuthState>((set) => ({
   login: async (email: string, password: string) => {
     const response = await apiLogin({ email, password });
     localStorage.setItem('accessToken', response.accessToken);
+    window.dispatchEvent(new CustomEvent('auth:session-changed'));
     set({
       token: response.accessToken,
       email: response.email,
@@ -51,6 +52,7 @@ export const useAuthStore = create<AuthState>((set) => ({
   register: async (email: string, password: string, firstName: string, lastName: string) => {
     const response = await apiRegister({ email, password, firstName, lastName });
     localStorage.setItem('accessToken', response.accessToken);
+    window.dispatchEvent(new CustomEvent('auth:session-changed'));
     set({
       token: response.accessToken,
       email: response.email,
@@ -68,6 +70,7 @@ export const useAuthStore = create<AuthState>((set) => ({
       console.error('Ошибка при выходе:', error);
     } finally {
       localStorage.removeItem('accessToken');
+      window.dispatchEvent(new CustomEvent('auth:session-changed'));
       set({ 
         token: null, 
         email: null, 
@@ -98,17 +101,19 @@ export const useAuthStore = create<AuthState>((set) => ({
         isAuthenticated: true,
         isInitialized: true // <-- 4. ВАЖНО: ставим true при успехе
       });
-    } catch (error) {
-      console.error('checkAuth: ошибка при проверке токена', error);
-      localStorage.removeItem('accessToken');
-      set({ 
-        isAuthenticated: false, 
-        firstName: null, 
-        lastName: null, 
-        email: null,
-        isInitialized: true // <-- 4. ВАЖНО: ставим true даже при ошибке, чтобы убрать лоадер
-      });
-    }
+      } catch (error) {
+        console.error('checkAuth: ошибка при проверке токена', error);
+        localStorage.removeItem('accessToken');
+        window.dispatchEvent(new CustomEvent('auth:session-changed'));
+        set({ 
+          token: null,
+          isAuthenticated: false, 
+          firstName: null, 
+          lastName: null, 
+          email: null,
+          isInitialized: true
+        });
+      }
   },
 
   updateUser: (firstName: string, lastName: string, email: string) => {
