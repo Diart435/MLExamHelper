@@ -27,8 +27,8 @@ interface TestItem {
   id: string;
   name: string;
   date: string;
-  questions: number;
-  grade: number;
+  questions: number | null;
+  grade: number | null;
 }
 
 interface MaterialResponse {
@@ -95,6 +95,26 @@ const mapMaterialToUI = (api: MaterialResponse): MaterialItem => {
     kind: kindMap[api.typeMaterial?.toUpperCase()] ?? 'Документ',
     status: statusMap[api.statusMaterial?.toUpperCase()] ?? 'progress',
     selected: false,
+  };
+};
+
+interface TestRowResponse {
+  testId: string;
+  title: string;
+  statusTest: string;
+  amountQuestions: string | null;
+  createdAt?: string;
+  lastGrade?: number | null;
+}
+
+const mapTestToUI = (row: TestRowResponse): TestItem => {
+  const questions = Number.parseInt(row.amountQuestions ?? '', 10);
+  return {
+    id: row.testId,
+    name: row.title,
+    date: row.createdAt ? new Date(row.createdAt).toLocaleDateString('ru-RU') : '—',
+    questions: Number.isNaN(questions) ? null : questions,
+    grade: row.lastGrade ?? null,
   };
 };
 
@@ -257,7 +277,8 @@ const CourseView = ({ course, onBack }: CourseViewProps) => {
   const navigate = useNavigate();
   const [materials, setMaterials] = useState<MaterialItem[]>([]);
   const [loadingMat, setLoadingMat] = useState(true);
-  const [tests] = useState<TestItem[]>([]);
+  const [tests, setTests] = useState<TestItem[]>([]);
+  const [loadingTests, setLoadingTests] = useState(true);
 
   const fetchMaterials = useCallback(async () => {
     setLoadingMat(true);
@@ -271,6 +292,23 @@ const CourseView = ({ course, onBack }: CourseViewProps) => {
     }
   }, [course.id]);
 
+  useEffect(() => { fetchMaterials(); }, [fetchMaterials]);
+
+  const fetchTests = useCallback(async () => {
+    setLoadingTests(true);
+    try {
+      const res = await apiClient.get<{ content: TestRowResponse[] }>('/tests', {
+        params: { courseId: course.id, page: 0, size: 50, sort: 'createdAt,desc' },
+      });
+      setTests((res.data.content ?? []).map(mapTestToUI));
+    } catch (err) {
+      console.error('Failed to load tests', err);
+    } finally {
+      setLoadingTests(false);
+    }
+  }, [course.id]);
+
+  useEffect(() => { fetchTests(); }, [fetchTests]);
   useEffect(() => { fetchMaterials(); }, [fetchMaterials]);
 
   return (
@@ -322,16 +360,18 @@ const CourseView = ({ course, onBack }: CourseViewProps) => {
               Открыть тесты
             </button>
             <div className="tests-list">
-              {tests.length === 0 ? (
+              {loadingTests ? (
+                <div className="skeleton-loader">Загрузка тестов…</div>
+              ) : tests.length === 0 ? (
                 <div className="empty-state">Пока нет созданных тестов</div>
               ) : (
                 tests.map((t) => (
                   <div key={t.id} className="test-row">
                     <div className="test-body">
                       <p className="test-name">{t.name}</p>
-                      <span className="test-meta">{t.date} · {t.questions} вопросов</span>
+                      <span className="test-meta">{t.date} · {t.questions ?? '—'} вопросов</span>
                     </div>
-                    <div className="test-grade" title="Оценка">{t.grade}</div>
+                    <div className="test-grade" title="Оценка">{t.grade ?? '—'}</div>
                   </div>
                 ))
               )}
@@ -375,7 +415,24 @@ const CoursesPage = () => {
         sort: sortBy === 'newest' ? 'createdAt,desc' : 'title,asc',
       };
       const pageResponse = await coursesApi.getAll(params);
-      const uiCourses = pageResponse.content.map((dto) => mapCourseDtoToUI(dto));
+      const uiCourses = await Promise.all(
+        pageResponse.content.map(async (dto) => {
+          const [matRes, testRes] = await Promise.allSettled([
+            apiClient.get<MaterialPage>('/materials', {
+              params: { courseId: dto.courseId, page: 0, size: 1 },
+            }),
+            apiClient.get<{ totalElements: number }>('/tests', {
+              params: { courseId: dto.courseId, page: 0, size: 1 },
+            }),
+          ]);
+
+          return mapCourseDtoToUI(dto, {
+            materialsCount: matRes.status === 'fulfilled' ? matRes.value.data.totalElements ?? 0 : 0,
+            testsCount: testRes.status === 'fulfilled' ? testRes.value.data.totalElements ?? 0 : 0,
+          });
+        }),
+      );
+
       setCourses(uiCourses);
       setTotalPages(pageResponse.totalPages);
     } catch (err: any) {
