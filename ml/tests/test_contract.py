@@ -322,7 +322,8 @@ class TestTaskParsing:
         assert task.num_questions is None
 
     def test_create_test_ignores_legacy_num_questions(self):
-        """Legacy-имя `num_questions` (ещё более старый формат) — тоже мимо."""
+        """Legacy-имя `num_questions` (ещё более старый формат) — тоже мимо:
+        полей размера в контракте нет, размер выбирает ML по объёму материала."""
         raw = {
             "task_id": "t1",
             "test_id": "test-1",

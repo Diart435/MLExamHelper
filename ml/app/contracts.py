@@ -203,13 +203,13 @@ class CreateTestTask:
     контекст из всех, отдаёт в LLM с JSON-output, парсит, валидирует, возвращает
     структурированный Test.
 
-    Размер теста: его выбирает ML — отдельным вызовом планировщика
-    (`services/test_planner.py`), который смотрит на материал и считает, сколько
-    проверяемых фактов в нём разбирается. Границы жёсткие: 1..30
-    (`MIN_QUESTIONS`/`MAX_QUESTIONS`). Backend в выборе размера не участвует —
-    он присылает только `task_id`, `test_id`, `material_ids`, `title`,
-    `difficulty`. Backend после получения теста сам пишет `tests.amount_questions =
-    len(questions)`.
+    Размер теста: его выбирает ML — кодом по объёму материала
+    (`services/test_size.py`: страницы → вопросы по таблице владельца).
+    Границы жёсткие: 1..30 (`MIN_QUESTIONS`/`MAX_QUESTIONS`).
+
+    Backend в выборе размера не участвует — он присылает только `task_id`,
+    `test_id`, `material_ids`, `title`, `difficulty`, а после получения теста
+    сам пишет `tests.amount_questions = len(questions)`.
 
     Внутреннее поле `num_questions` осталось: им пользуются внутренние вызовы
     и тесты (прямой запуск генератора с заданным числом вопросов). В JSON оно
@@ -258,8 +258,8 @@ class CreateTestTask:
             raise ValueError("material_ids must be a non-empty list")
         # Legacy `num_questions`, legacy `amount_questions`/`amountQuestions`
         # из payload'а ИГНОРИРУЮТСЯ: поля размера в контракте больше нет —
-        # размер выбирает ML-планировщик. Старые сообщения в Redis Streams
-        # остались лежать — их нельзя ронять, поэтому просто читаем мимо
+        # размер выбирает ML по объёму материала. Старые сообщения в Redis
+        # Streams остались лежать — их нельзя ронять, поэтому просто читаем мимо
         # (лишние ключи игнорируются, как и любые другие).
         # Лимит difficulty проверяет __post_init__.
         return cls(

@@ -1,19 +1,21 @@
-"""Гибрид генерации: маленький материал целиком, большой — через map-reduce.
+"""Генерация теста: единый путь «N вопросов — N блоков — N тем».
 
-Проверяем ровно то, ради чего гибрид и делался:
+Раньше путь выбирался по объёму материала (fast / map-reduce). Теперь путь
+один: сколько вопросов насчитано по объёму материала, столько блоков уходит
+в модель. Проверяем ровно это:
 
-  - маленький материал идёт по старому пути (планировщик + весь текст);
-  - большой материал НЕ идёт по старому пути: «первые N чанков» покрывали
-    меньше трети лекции, поэтому вместо них собираются факты по всему
-    документу;
-  - вопросы покрывают документ целиком, а не его начало;
-  - каждый вопрос привязан к блоку, из которого взят его факт;
-  - темы чередуются: вопросы по одной теме не стоят подряд.
+  - размер выбирает код по объёму материала (`test_size.questions_for_pages`);
+  - в контекст уходит ровно N блоков — ни больше (дорого), ни меньше;
+  - блоки разбросаны по документу (окна со случайными разрывами), а не взяты
+    с начала: префиксом тест был однобоким;
+  - материал меньше, чем расчётный размер, — вопросов столько, сколько есть
+    блоков;
+  - каждый вопрос привязан к своему блоку из плана (позиционно);
+  - повторный прогон по тому же материалу берёт другие окна.
 
-Размер теста на обоих путях считает КОД по объёму материала
-(`test_size.py`): число страниц → число вопросов. Поэтому фикстуры
-задают чанкам реальные номера страниц (примерно три чанка на страницу) —
-иначе объём материала не считается и размер не выводится.
+Внутреннее поле `CreateTestTask.num_questions` (прямые вызовы генератора и
+тесты) размер задавать может — в payload'е его нет, поэтому в проде размер
+всегда считается по объёму материала.
 
 Без реального провайдера LLM — мокаем LLMClient.
 """
@@ -29,21 +31,15 @@ import pytest
 
 from app.contracts import CreateTestTask
 from app.services.rag import RAGService
-from app.services.test_generator import (
-    MAX_CONTEXT_CHUNKS,
-    TestGenerator,
-    question_mix,
-    spread_types,
-)
+from app.services.test_generator import TestGenerator, question_mix, spread_types
 from app.services.test_size import questions_for_pages
-from app.services.vector_store import InMemoryVectorStore, normalize_chunk_id
+from app.services.vector_store import InMemoryVectorStore
 
 
 MATERIAL_ID = 101
-TOPICS = ["тема A", "тема B", "тема C"]
 LABELS_RE = re.compile(r"\[(C\d+)\]")
-# В map-промпте метки идут списком без скобок: «Метки блоков: C1, C2, …».
-BARE_LABELS_RE = re.compile(r"C\d+")
+# Номер блока в тексте фикстуры: «текст блока 42 — раздел 4, тема …».
+BLOCK_RE = re.compile(r"текст блока (\d+)")
 
 # Сколько чанков на страницу в фикстурах: примерно столько, сколько даёт
 # нарезка PDF средней плотности. Номера страниц нужны для расчёта объёма.
@@ -66,14 +62,14 @@ async def _rag_with_chunks(count: int) -> RAGService:
 
     У каждого чанка проставлен номер страницы (примерно `CHUNKS_PER_PAGE`
     чанков на страницу) — по нему код считает объём материала, а по объёму —
-    размер теста.
+    размер теста в legacy-ветке.
     """
     store = InMemoryVectorStore()
     rag = RAGService(store=store, embeddings=_StubEmbeddings(), llm=MagicMock())
     for i in range(count):
         await store.add(
             f"{MATERIAL_ID}:{i:06d}",
-            f"текст блока {i} — раздел {i // 10}, тема {TOPICS[i % len(TOPICS)]}",
+            f"текст блока {i} — раздел {i // 10}",
             np.random.rand(8).astype(np.float32),
             str(MATERIAL_ID),
             page_number=i // CHUNKS_PER_PAGE + 1,
@@ -87,26 +83,12 @@ def _pages_of(count: int) -> int:
     return -(-count // CHUNKS_PER_PAGE)
 
 
-def _map_payload(user_message: str) -> str:
-    """Ответ map-фазы: по одному факту на каждую тему, из первых блоков пачки.
-
-    Метки блоков пачки берём из самого промпта — так тест работает с любым
-    разбиением на пачки и не подгоняет ответ под заранее известные номера.
-    """
-    labels = BARE_LABELS_RE.findall(user_message.split("Метки блоков:")[-1])
-    facts = [
-        {
-            "fact": f"факт {i} из блока {label}",
-            "chunk_ref": label,
-            "topic": TOPICS[i % len(TOPICS)],
-        }
-        for i, label in enumerate(labels[: len(TOPICS)])
-    ]
-    return json.dumps({"facts": facts}, ensure_ascii=False)
-
-
 def _test_payload(n: int, difficulty: str) -> str:
-    """Ответ генератора: N вопросов нужных типов (микс — по сложности)."""
+    """Ответ генератора: N вопросов нужных типов (микс — по сложности).
+
+    Метку блока ставим всем вопросам одну и ту же (`C1`) — так проверяется
+    позиционная привязка: код обязан переписать её на блок из плана.
+    """
     types = spread_types(question_mix(n, difficulty))
     questions: list[dict] = []
     for i, qtype in enumerate(types, start=1):
@@ -134,36 +116,20 @@ def _test_payload(n: int, difficulty: str) -> str:
     return json.dumps({"title": "Тест по лекции", "questions": questions}, ensure_ascii=False)
 
 
-def _planner_payload(num_questions: int) -> str:
-    """Ответ планировщика: темы с количеством вопросов на каждую."""
-    half = num_questions // 2
-    return json.dumps(
-        {
-            "topics": [
-                {"topic": "тема A", "count": half},
-                {"topic": "тема B", "count": num_questions - half},
-            ],
-        },
-        ensure_ascii=False,
-    )
-
-
 class _FakeLLM:
     """Мок LLM, который различает вызовы по требуемой схеме.
 
-    Схемы у трёх вызовов разные и непересекающиеся: у map-фазы в свойствах
-    `facts`, у планировщика — `topics`, у генератора — `questions`. Раньше
-    планировщик отличался полем `num_questions`, но поля больше нет: размер
-    считает код, и в схеме ответа модели остались одни `topics`.
+    Схемы у двух вызовов разные и непересекающиеся: у планировщика — `topics`,
+    у генератора — `questions`. Схемы с `facts` (старая map-фаза) больше нет:
+    её появление означало бы, что генератор снова пошёл по map-reduce.
     """
 
-    def __init__(self, test_payload: str, planner_payload: str | None = None) -> None:
+    def __init__(self, test_payload: str) -> None:
         self.test_payload = test_payload
-        self.planner_payload = planner_payload
-        self.map_calls = 0
         self.planner_calls = 0
         self.generate_calls = 0
         self.calls: list[dict] = []
+        self.schemas: list[dict] = []
 
     async def chat_json(
         self, user_message, *, validator, system_prompt=None,
@@ -171,12 +137,14 @@ class _FakeLLM:
     ):
         props = set((schema or {}).get("properties", {}))
         self.calls.append({"user": user_message, "system": system_prompt, "schema": schema})
-        if "facts" in props:
-            self.map_calls += 1
-            raw = _map_payload(user_message)
-        elif "topics" in props:
+        self.schemas.append(schema or {})
+        if "topics" in props:
             self.planner_calls += 1
-            raw = self.planner_payload or _planner_payload(6)
+            # Сколько тем нужно — прямо из схемы планировщика (minItems=maxItems=N).
+            n = schema["properties"]["topics"]["maxItems"]
+            raw = json.dumps(
+                {"topics": [f"тема {i + 1}" for i in range(n)]}, ensure_ascii=False,
+            )
         else:
             self.generate_calls += 1
             raw = self.test_payload
@@ -188,235 +156,211 @@ def _labels_in(prompt: str) -> list[str]:
     return LABELS_RE.findall(prompt)
 
 
-class TestFastPath:
-    """Маленький материал: всё как раньше — планировщик + материал целиком."""
+def _blocks_in(prompt: str) -> list[int]:
+    """Номера блоков материала, попавших в текст промпта (по тексту фикстуры)."""
+    return [int(x) for x in BLOCK_RE.findall(prompt)]
+
+
+def _plan_blocks(system: str) -> list[str]:
+    """Метка блока из каждой строки плана («… | блок C7»)."""
+    return [
+        line.split("| блок ")[1].strip()
+        for line in system.splitlines()
+        if "| блок " in line
+    ]
+
+
+def _task(**kwargs) -> CreateTestTask:
+    params = {
+        "task_id": "t1",
+        "test_id": "T1",
+        "material_ids": [MATERIAL_ID],
+        "title": "Quiz",
+        "num_questions": None,
+        "difficulty": "medium",
+    }
+    params.update(kwargs)
+    return CreateTestTask(**params)
+
+
+class TestSizeFromVolume:
+    """Размер теста выбирает код по объёму материала."""
 
     @pytest.mark.asyncio
-    async def test_small_material_uses_planner_and_whole_text(self):
+    async def test_size_comes_from_material_volume(self):
+        """10 чанков (4 страницы) → 8 вопросов по таблице владельца."""
         rag = await _rag_with_chunks(10)
-        # 10 чанков по 3 на страницу → 4 страницы → 8 вопросов по объёму.
         expected_n = questions_for_pages(_pages_of(10))
-        llm = _FakeLLM(_test_payload(expected_n, "medium"), _planner_payload(expected_n))
+        llm = _FakeLLM(_test_payload(expected_n, "medium"))
         gen = TestGenerator(rag=rag, llm=llm)
 
-        task = CreateTestTask(
-            task_id="t1", test_id="T1", material_ids=[MATERIAL_ID],
-            title="Quiz", num_questions=None, difficulty="medium",
-        )
-        test = await gen.generate(task)
+        test = await gen.generate(_task(num_questions=None))
 
-        assert llm.planner_calls == 1
-        assert llm.map_calls == 0
         assert len(test.questions) == expected_n
-        # Весь материал — в промпте: 10 блоков, все с метками.
+
+    @pytest.mark.asyncio
+    async def test_internal_num_questions_overrides_volume(self):
+        """Внутреннее поле задаёт размер для прямых вызовов генератора.
+
+        В payload'е его нет — в проде размер всегда считается по объёму.
+        """
+        rag = await _rag_with_chunks(10)
+        llm = _FakeLLM(_test_payload(5, "medium"))
+        gen = TestGenerator(rag=rag, llm=llm)
+
+        test = await gen.generate(_task(num_questions=5))
+
+        assert len(test.questions) == 5
+
+    @pytest.mark.asyncio
+    async def test_material_smaller_than_size(self):
+        """Материала меньше расчётного размера — вопросов столько, сколько
+        есть блоков: добивать нечем."""
+        rag = await _rag_with_chunks(2)
+        llm = _FakeLLM(_test_payload(2, "medium"))
+        gen = TestGenerator(rag=rag, llm=llm)
+
+        test = await gen.generate(_task(num_questions=None))
+
+        assert len(test.questions) == 2
+
+
+class TestContextBudget:
+    """В контекст уходит ровно N блоков — ни больше, ни меньше."""
+
+    @pytest.mark.asyncio
+    async def test_prompt_holds_exactly_n_blocks(self):
+        """200 чанков материала, 10 вопросов — в промпте 10 блоков, не 200."""
+        rag = await _rag_with_chunks(200)
+        llm = _FakeLLM(_test_payload(10, "medium"))
+        gen = TestGenerator(rag=rag, llm=llm)
+
+        await gen.generate(_task(num_questions=10))
+
         used = _labels_in(llm.calls[-1]["user"])
         assert len(used) == 10
+        assert len(set(used)) == 10
 
     @pytest.mark.asyncio
-    async def test_fast_path_size_comes_from_material_volume(self):
-        """Размер fast-пути считает код по страницам материала."""
-        rag = await _rag_with_chunks(10)
-        expected_n = questions_for_pages(_pages_of(10))
-        llm = _FakeLLM(_test_payload(expected_n, "medium"), _planner_payload(expected_n))
-        gen = TestGenerator(rag=rag, llm=llm)
+    async def test_blocks_spread_over_whole_document(self):
+        """Блоки разбросаны по документу, а не взяты с начала.
 
-        task = CreateTestTask(
-            task_id="t1", test_id="T1", material_ids=[MATERIAL_ID],
-            title="Quiz", num_questions=None, difficulty="medium",
-        )
-        test = await gen.generate(task)
-        assert len(test.questions) == expected_n
+        Окна режут документ на пропорциональные зоны, поэтому блок есть и в
+        начале, и в конце — префиксом тест был однобоким.
+        """
+        rag = await _rag_with_chunks(200)
+        llm = _FakeLLM(_test_payload(10, "medium"))
+        gen = TestGenerator(rag=rag, llm=llm, seed=7)
 
-    @pytest.mark.asyncio
-    async def test_fast_path_binds_questions_to_chunks(self):
-        rag = await _rag_with_chunks(10)
-        expected_n = questions_for_pages(_pages_of(10))
-        llm = _FakeLLM(_test_payload(expected_n, "medium"), _planner_payload(expected_n))
-        gen = TestGenerator(rag=rag, llm=llm)
+        await gen.generate(_task(num_questions=10))
 
-        task = CreateTestTask(
-            task_id="t1", test_id="T1", material_ids=[MATERIAL_ID],
-            title="Quiz", num_questions=None, difficulty="medium",
-        )
-        test = await gen.generate(task)
-        assert all(q.source_chunk_id for q in test.questions)
-
-
-class TestMapReducePath:
-    """Большой материал: факты по всему документу, потом тест по ним."""
+        blocks = _blocks_in(llm.calls[-1]["user"])
+        assert len(blocks) == 10
+        assert min(blocks) < 40
+        assert max(blocks) >= 160
 
     @pytest.mark.asyncio
-    async def test_big_material_skips_planner(self):
-        rag = await _rag_with_chunks(MAX_CONTEXT_CHUNKS + 30)
-        llm = _FakeLLM(_test_payload(21, "medium"))
-        gen = TestGenerator(rag=rag, llm=llm)
+    async def test_different_seeds_take_different_windows(self):
+        """Повторный прогон по тому же материалу берёт другие куски."""
+        rag = await _rag_with_chunks(200)
+        llm1 = _FakeLLM(_test_payload(10, "medium"))
+        llm2 = _FakeLLM(_test_payload(10, "medium"))
 
-        task = CreateTestTask(
-            task_id="t1", test_id="T1", material_ids=[MATERIAL_ID],
-            title="Quiz", num_questions=None, difficulty="medium",
-        )
-        await gen.generate(task)
+        await TestGenerator(rag=rag, llm=llm1, seed=1).generate(_task(num_questions=10))
+        await TestGenerator(rag=rag, llm=llm2, seed=2).generate(_task(num_questions=10))
 
-        # Планировщик на этом пути не зовём: он смотрел бы на обрезанный
-        # контекст и не увидел бы материал целиком.
-        assert llm.planner_calls == 0
-        assert llm.map_calls == 7  # 150 блоков по 24 в пачке
+        first = set(_blocks_in(llm1.calls[-1]["user"]))
+        second = set(_blocks_in(llm2.calls[-1]["user"]))
+        assert first != second
+
+    @pytest.mark.asyncio
+    async def test_seed_is_logged_and_reproducible(self):
+        """Сид задаётся один раз на прогон: с ним выборка повторяется."""
+        rag = await _rag_with_chunks(200)
+        llm1 = _FakeLLM(_test_payload(10, "medium"))
+        llm2 = _FakeLLM(_test_payload(10, "medium"))
+
+        gen1 = TestGenerator(rag=rag, llm=llm1, seed=99)
+        gen2 = TestGenerator(rag=rag, llm=llm2, seed=99)
+
+        assert gen1.seed == 99
+        await gen1.generate(_task(num_questions=10))
+        await gen2.generate(_task(num_questions=10))
+
+        assert _blocks_in(llm1.calls[-1]["user"]) == _blocks_in(llm2.calls[-1]["user"])
+
+
+class TestQuestionBinding:
+    """Вопрос привязан к своему блоку из плана."""
+
+    @pytest.mark.asyncio
+    async def test_question_bound_to_planned_block(self):
+        """Метка блока у вопроса = метка на его строке плана.
+
+        Модель в моке отвечает «C1» на все вопросы — код обязан переписать
+        метку на блок из плана (позиционная привязка).
+        """
+        rag = await _rag_with_chunks(200)
+        llm = _FakeLLM(_test_payload(10, "medium"))
+        gen = TestGenerator(rag=rag, llm=llm, seed=3)
+
+        test = await gen.generate(_task(num_questions=10))
+
+        planned = _plan_blocks(llm.calls[-1]["system"])
+        assert len(planned) == 10
+        assert [q.source_chunk_ref for q in test.questions] == planned
+
+    @pytest.mark.asyncio
+    async def test_source_chunk_id_resolves(self):
+        """Метка разворачивается в UUID чанка — у каждого вопроса свой."""
+        rag = await _rag_with_chunks(200)
+        llm = _FakeLLM(_test_payload(10, "medium"))
+        gen = TestGenerator(rag=rag, llm=llm, seed=3)
+
+        test = await gen.generate(_task(num_questions=10))
+
+        ids = [q.source_chunk_id for q in test.questions]
+        assert all(ids)
+        assert len(set(ids)) == 10
+
+    @pytest.mark.asyncio
+    async def test_plan_line_carries_topic_and_block(self):
+        """В строке плана — и тема, и метка блока-источника."""
+        rag = await _rag_with_chunks(20)
+        llm = _FakeLLM(_test_payload(5, "medium"))
+        gen = TestGenerator(rag=rag, llm=llm, seed=3)
+
+        await gen.generate(_task(num_questions=5))
+
+        system = llm.calls[-1]["system"]
+        lines = [ln for ln in system.splitlines() if "| блок " in ln]
+        assert len(lines) == 5
+        assert all("тема: «" in ln for ln in lines)
+
+
+class TestCalls:
+    """Два вызова LLM на тест: планировщик и генератор."""
+
+    @pytest.mark.asyncio
+    async def test_planner_and_generator_called_once(self):
+        rag = await _rag_with_chunks(50)
+        llm = _FakeLLM(_test_payload(7, "medium"))
+        gen = TestGenerator(rag=rag, llm=llm, seed=5)
+
+        await gen.generate(_task(num_questions=7))
+
+        assert llm.planner_calls == 1
         assert llm.generate_calls == 1
+        assert len(llm.calls) == 2
 
     @pytest.mark.asyncio
-    async def test_size_comes_from_facts(self):
-        """Размер теста — число собранных фактов (21 = 7 пачек × 3 темы).
+    async def test_no_map_reduce_phase(self):
+        """Старая map-фаза (схема с `facts`) больше не вызывается."""
+        rag = await _rag_with_chunks(200)
+        llm = _FakeLLM(_test_payload(10, "medium"))
+        gen = TestGenerator(rag=rag, llm=llm, seed=5)
 
-        По объёму материала код посчитал бы 30 вопросов (50 страниц), но
-        фактов собралось 21 — и добивать их нечем.
-        """
-        rag = await _rag_with_chunks(MAX_CONTEXT_CHUNKS + 30)
-        llm = _FakeLLM(_test_payload(21, "medium"))
-        gen = TestGenerator(rag=rag, llm=llm)
+        await gen.generate(_task(num_questions=10))
 
-        task = CreateTestTask(
-            task_id="t1", test_id="T1", material_ids=[MATERIAL_ID],
-            title="Quiz", num_questions=None, difficulty="medium",
-        )
-        test = await gen.generate(task)
-        assert len(test.questions) == 21
-
-    @pytest.mark.asyncio
-    async def test_size_is_capped_by_material_volume(self):
-        """Размер map-пути = min(правило по объёму, число фактов).
-
-        150 чанков = 50 страниц → правило даёт 30 вопросов, фактов собрано
-        21 → тест из 21 вопроса.
-        """
-        rag = await _rag_with_chunks(MAX_CONTEXT_CHUNKS + 30)
-        rule_n = questions_for_pages(_pages_of(MAX_CONTEXT_CHUNKS + 30))
-        llm = _FakeLLM(_test_payload(21, "medium"))
-        gen = TestGenerator(rag=rag, llm=llm)
-
-        task = CreateTestTask(
-            task_id="t1", test_id="T1", material_ids=[MATERIAL_ID],
-            title="Quiz", num_questions=None, difficulty="medium",
-        )
-        test = await gen.generate(task)
-        assert len(test.questions) == min(rule_n, 21)
-
-    @pytest.mark.asyncio
-    async def test_context_holds_only_blocks_behind_facts(self):
-        """В промпт попадают только блоки-источники фактов — и все они."""
-        rag = await _rag_with_chunks(MAX_CONTEXT_CHUNKS + 30)
-        llm = _FakeLLM(_test_payload(21, "medium"))
-        gen = TestGenerator(rag=rag, llm=llm)
-
-        task = CreateTestTask(
-            task_id="t1", test_id="T1", material_ids=[MATERIAL_ID],
-            title="Quiz", num_questions=None, difficulty="medium",
-        )
-        await gen.generate(task)
-
-        used = _labels_in(llm.calls[-1]["user"])
-        # 21 факт из 21 разных блоков — в промпте ровно 21 блок, а не 150.
-        assert len(used) == 21
-        assert len(set(used)) == 21
-
-    @pytest.mark.asyncio
-    async def test_test_covers_whole_document(self):
-        """Блоки-источники разбросаны по документу, а не взяты с начала."""
-        rag = await _rag_with_chunks(MAX_CONTEXT_CHUNKS + 30)
-        llm = _FakeLLM(_test_payload(21, "medium"))
-        gen = TestGenerator(rag=rag, llm=llm)
-
-        task = CreateTestTask(
-            task_id="t1", test_id="T1", material_ids=[MATERIAL_ID],
-            title="Quiz", num_questions=None, difficulty="medium",
-        )
-        await gen.generate(task)
-
-        used = sorted(int(label[1:]) for label in _labels_in(llm.calls[-1]["user"]))
-        # Последняя пачка (блоки 125..150) обязана попасть в тест — иначе
-        # вторая половина лекции в тест не попадает, как и раньше.
-        assert max(used) > 120
-        # И блоки из начала документа тоже — тест не «хвост».
-        assert min(used) <= 25
-
-    @pytest.mark.asyncio
-    async def test_questions_bound_to_their_fact_chunk(self):
-        """Вопрос ссылается на блок, из которого взят его факт."""
-        rag = await _rag_with_chunks(MAX_CONTEXT_CHUNKS + 30)
-        llm = _FakeLLM(_test_payload(21, "medium"))
-        gen = TestGenerator(rag=rag, llm=llm)
-
-        task = CreateTestTask(
-            task_id="t1", test_id="T1", material_ids=[MATERIAL_ID],
-            title="Quiz", num_questions=None, difficulty="medium",
-        )
-        test = await gen.generate(task)
-
-        expected = {
-            normalize_chunk_id(f"{MATERIAL_ID}:{int(label[1:]) - 1:06d}")
-            for label in _labels_in(llm.calls[-1]["user"])
-        }
-        got = {q.source_chunk_id for q in test.questions}
-        assert got <= expected
-        assert len(got) == 21
-
-    @pytest.mark.asyncio
-    async def test_prompt_carries_facts_and_topics(self):
-        """В промпте видно и тему, и опорный факт с меткой блока."""
-        rag = await _rag_with_chunks(MAX_CONTEXT_CHUNKS + 30)
-        llm = _FakeLLM(_test_payload(21, "medium"))
-        gen = TestGenerator(rag=rag, llm=llm)
-
-        task = CreateTestTask(
-            task_id="t1", test_id="T1", material_ids=[MATERIAL_ID],
-            title="Quiz", num_questions=None, difficulty="medium",
-        )
-        await gen.generate(task)
-
-        system = llm.calls[-1]["system"]
-        assert "факт:" in system
-        assert "тема: «тема A»" in system
-        plan_lines = [ln for ln in system.splitlines() if "факт:" in ln]
-        assert len(plan_lines) == 21
-
-    @pytest.mark.asyncio
-    async def test_topics_have_no_adjacent_duplicates(self):
-        """Темы из фактов уже перемешаны: соседние вопросы — разные темы."""
-        rag = await _rag_with_chunks(MAX_CONTEXT_CHUNKS + 30)
-        llm = _FakeLLM(_test_payload(21, "medium"))
-        gen = TestGenerator(rag=rag, llm=llm)
-
-        task = CreateTestTask(
-            task_id="t1", test_id="T1", material_ids=[MATERIAL_ID],
-            title="Quiz", num_questions=None, difficulty="medium",
-        )
-        await gen.generate(task)
-
-        system = llm.calls[-1]["system"]
-        lines = [ln for ln in system.splitlines() if "факт:" in ln]
-        topics = [ln.split("«")[1].split("»")[0] for ln in lines]
-        assert len(topics) == 21
-        assert all(a != b for a, b in zip(topics, topics[1:]))
-
-    @pytest.mark.asyncio
-    async def test_no_facts_raises_value_error(self):
-        """Ни одного факта — обычная ошибка, а не пустой тест."""
-        rag = await _rag_with_chunks(MAX_CONTEXT_CHUNKS + 30)
-
-        class _EmptyLLM(_FakeLLM):
-            async def chat_json(self, user_message, *, validator, system_prompt=None,
-                                max_retries=3, schema=None, max_tokens=None):
-                props = set((schema or {}).get("properties", {}))
-                if "facts" in props:
-                    self.map_calls += 1
-                    return validator({"facts": []})
-                raise AssertionError("генератор не должен был зваться")
-
-        llm = _EmptyLLM(_test_payload(21, "medium"))
-        gen = TestGenerator(rag=rag, llm=llm)
-
-        task = CreateTestTask(
-            task_id="t1", test_id="T1", material_ids=[MATERIAL_ID],
-            title="Quiz", num_questions=None, difficulty="medium",
-        )
-        with pytest.raises(ValueError, match="facts"):
-            await gen.generate(task)
+        for schema in llm.schemas:
+            assert "facts" not in schema.get("properties", {})

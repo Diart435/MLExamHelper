@@ -1,9 +1,11 @@
 from dataclasses import dataclass
+import random
 
 import numpy as np
 from loguru import logger
 
 from app.services import chunk_filter
+from app.services.chunk_selection import select_chunk_indices
 from app.services.chunker import PAGE_BREAK, detect_heading, split_text_with_spans
 from app.services.embeddings import EmbeddingsClient
 from app.services.llm import LLMClient
@@ -293,6 +295,62 @@ class RAGService:
                 ))
             out.append((mid, chunks))
         return out
+
+    async def select_chunks_for_materials(
+        self,
+        material_ids: list[str | int],
+        num_questions: int,
+        rng: random.Random,
+    ) -> list[tuple[str, list[ChunkRef]]]:
+        """Отобрать N чанков из всех материалов — окнами со случайными разрывами.
+
+        Бюджет теста — N чанков (по одному на вопрос), а не «все подряд»:
+        материал на 800 чанков при 10 вопросах раньше уходил в модель целиком
+        и стоил как map-reduce. Здесь в модель попадают ровно N чанков,
+        разложенных окнами по всему документу (`chunk_selection`).
+
+        Материалы склеиваются в один список в порядке «сначала первый, потом
+        второй», окна режут этот список — поэтому крупный материал не
+        вытесняет мелкий: если документов несколько, каждый попадает в своё
+        окно по общей пропорции.
+
+        Метки `C1…` нумеруются **по отобранным** чанкам и сквозные на весь
+        контекст: в промпте видны только они, поэтому `enum` в JSON Schema
+        перечисляет ровно те метки, которые модель может назвать.
+        """
+        ids = [str(m) for m in material_ids]
+        if not ids or num_questions <= 0:
+            return []
+
+        flat: list[tuple[str, Hit]] = []
+        for mid in ids:
+            for h in await self._store.get_chunks(mid):
+                flat.append((mid, h))
+        if not flat:
+            return []
+
+        idxs = select_chunk_indices(len(flat), num_questions, rng)
+        if not idxs:
+            return []
+
+        groups: dict[str, list[ChunkRef]] = {}
+        order: list[str] = []
+        counter = 0
+        for i in idxs:
+            mid, h = flat[i]
+            if mid not in groups:
+                groups[mid] = []
+                order.append(mid)
+            counter += 1
+            groups[mid].append(ChunkRef(
+                ref=f"C{counter}",
+                chunk_id=normalize_chunk_id(h.chunk_id),
+                text=h.text,
+                page_number=h.page_number,
+                heading=h.heading,
+                ordinal=h.ordinal,
+            ))
+        return [(mid, groups[mid]) for mid in order]
 
     async def count_material_chunks(self, material_ids: list[str | int]) -> int:
         """Суммарное число чанков по материалам."""

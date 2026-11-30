@@ -151,8 +151,8 @@ def expected_task_payload(channel: str, example: dict[str, Any]) -> dict[str, An
         )
 
     if task_type == "create_test":
-        # Размера в задаче нет: его выбирает ML-планировщик. Поля `amount_questions`
-        # в контракте не существует (v4.2).
+        # Размера в задаче нет: его выбирает ML-планировщик по объёму
+        # материала. Поля `amount_questions` в контракте не существует (v4.2).
         return json.loads(
             CreateTestTask(
                 task_id=example["task_id"],
@@ -635,3 +635,28 @@ class TestContractV41:
         broken["test"]["questions"][0]["answer_key"] = {}
         errors = list(Draft202012Validator(schema).iter_errors(broken))
         assert errors, "пустой answer_key должен не проходить валидацию"
+
+
+class TestCreateTestTaskHasNoSize:
+    """В задаче создания теста нет поля размера: его выбирает ML по объёму
+    материала (контракт v4.2). Backend присылает ровно пять ключей."""
+
+    def test_schema_has_no_size_field(self):
+        schema = load_json(schema_path("create-test:be-to-ml"))
+        assert "num_questions" not in schema["properties"]
+        assert "amount_questions" not in schema["properties"]
+        assert "amountQuestions" not in schema["properties"]
+
+    def test_example_has_exactly_five_keys(self):
+        example = load_json(example_path("create-test:be-to-ml"))
+        assert set(example) == {
+            "task_id", "test_id", "material_ids", "title", "difficulty",
+        }
+
+    def test_payload_matches_example(self):
+        """Payload, собранный кодом, совпадает с каноническим примером."""
+        schema = load_json(schema_path("create-test:be-to-ml"))
+        example = load_json(example_path("create-test:be-to-ml"))
+        payload = expected_task_payload("create-test:be-to-ml", example)
+        Draft202012Validator(schema).validate(payload)
+        assert payload == example
