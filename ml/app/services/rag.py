@@ -7,7 +7,7 @@ from loguru import logger
 from app.services import chunk_filter
 from app.services.chunk_selection import select_chunk_indices
 from app.services.chunker import PAGE_BREAK, detect_heading, split_text_with_spans
-from app.services.embeddings import EmbeddingsClient
+from app.services.embeddings import EmbeddingsClient, estimate_tokens
 from app.services.llm import LLMClient
 from app.services.reranker import Reranker
 from app.services.test_size import MaterialVolume
@@ -19,20 +19,20 @@ from app.services.vector_store import (
     normalize_chunk_id,
 )
 
-# Потолок индексации: сколько чанков одного материала попадает в индекс.
+# Потолок индексации: сколько токенов одного материала попадает в индекс.
 #
-# Зачем: эмбеддинги уходят провайдеру ОДНИМ запросом, а провайдер принимает
-# не больше 300 000 токенов на запрос. Книга на 444 страницы даёт 1713
-# чанков = 574 191 токен -> 400 BadRequest, материал не индексируется вовсе.
-# 600 чанков = ~201 000 токенов (замерено: 574 191 токен на 1713 чанков,
-# то есть ~335 токенов на чанк) — в лимит провайдера укладывается.
+# Зачем: провайдер эмбеддингов принимает не больше 300 000 токенов на запрос.
+# Книга на 444 страницы даёт 1713 чанков = 574 191 токен -> 400 BadRequest,
+# материал не индексировался вовсе. Запросы теперь режутся на батчи
+# (embeddings.split_by_tokens), но и сам материал не должен быть безграничным:
+# 300 000 токенов — это ~894 чанка книги, то есть первые ~215 страниц.
 #
 # Что происходит с хвостом: он НЕ индексируется. Материал помечается
 # готовым, но вопросы могут прийти только из начала документа. Это
 # осознанный размен: дешёвый и предсказуемый ingest на книгах в 444 страницы
 # вместо отказа. Покрытие по исходнику видно только по логу индексации —
 # отдельного флага в схеме БД нет.
-MAX_INDEXED_CHUNKS = 600
+MAX_INDEX_TOKENS = 300_000
 
 
 @dataclass
@@ -150,6 +150,23 @@ class RAGService:
         lines = [ln for ln in prefix.split("\n") if ln.strip()]
         return detect_heading(lines[-window:])
 
+    @staticmethod
+    def _truncate_to_budget(
+        kept: list[tuple[str, int | None, str | None]],
+    ) -> list[tuple[str, int | None, str | None]]:
+        """Обрезать материал по бюджету токенов — остаётся начало документа.
+
+        Первый чанк остаётся всегда: иначе материал не индексируется вовсе, и
+        вопросы по нему создать нельзя.
+        """
+        tokens = 0
+        for i, (text, _page, _heading) in enumerate(kept):
+            chunk_tokens = estimate_tokens(text)
+            if i > 0 and tokens + chunk_tokens > MAX_INDEX_TOKENS:
+                return kept[:i]
+            tokens += chunk_tokens
+        return kept
+
     async def index_material(self, material_id: str | int, text: str) -> int:
         """Нарезать, почистить, эмбеддингировать и сохранить материал.
 
@@ -163,9 +180,9 @@ class RAGService:
              (следствие `overlap`) выбрасываются;
           4. эмбеддинги считаются **только по оставшимся** чанкам — не
              тратим запросы на мусор;
-          5. материал больше `MAX_INDEXED_CHUNKS` чанков обрезается по
+          5. материал больше `MAX_INDEX_TOKENS` токенов обрезается по
              началу документа — иначе провайдер эмбеддингов отвергает
-             запрос (лимит 300 000 токенов);
+             запрос (лимит 300 000 токенов на запрос);
           6. `chunk_id` детерминированный (`<material_id>:<ordinal>`), поэтому
              повторный ingest перезапишет те же строки, а не заведёт дубли.
         """
@@ -197,12 +214,15 @@ class RAGService:
             logger.warning(f"All chunks for material {mid} turned out to be noise")
             return 0
 
-        if len(kept) > MAX_INDEXED_CHUNKS:
+        truncated = self._truncate_to_budget(kept)
+        if len(truncated) < len(kept):
+            indexed_tokens = sum(estimate_tokens(t) for t, _p, _h in truncated)
             logger.warning(
-                f"Material {mid}: indexed only first {MAX_INDEXED_CHUNKS} of "
-                f"{len(kept)} chunks — document is too large, the rest is not indexed"
+                f"Material {mid}: indexed only first {len(truncated)} of "
+                f"{len(kept)} chunks (~{indexed_tokens} of {MAX_INDEX_TOKENS} tokens) "
+                f"— document is too large, the rest is not indexed"
             )
-            kept = kept[:MAX_INDEXED_CHUNKS]
+            kept = truncated
 
         vectors = await self.embeddings.embed_batch([t for t, _p, _h in kept])
         for ordinal, ((chunk_text, page, heading), vec) in enumerate(zip(kept, vectors)):

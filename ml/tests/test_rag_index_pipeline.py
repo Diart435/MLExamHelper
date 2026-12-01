@@ -13,10 +13,12 @@ import pytest
 
 import app.services.rag as rag_module
 from app.services.chunker import PAGE_BREAK
+from app.services.embeddings import estimate_tokens
 from app.services.rag import RAGService
 from app.services.vector_store import InMemoryVectorStore
 
 MID = "mat-1"
+MID2 = "mat-2"
 
 
 class _StubEmbeddings:
@@ -172,9 +174,8 @@ async def test_oversized_document_is_indexed_partially(monkeypatch):
 
     Зачем: провайдер эмбеддингов принимает не больше 300 000 токенов на запрос,
     а книга на 444 страницы даёт 1713 чанков = 574 191 токен и падает с 400.
-    Обрезаем по потолку чанков; хвост документа не индексируется вовсе.
+    Обрезаем по бюджету токенов; хвост документа не индексируется вовсе.
     """
-    monkeypatch.setattr(rag_module, "MAX_INDEXED_CHUNKS", 3)
     rag, store = _make_service()
     paragraphs = [
         f"Параграф {i}. Обсуждается понятие матрицы {i} и вектора {i}."
@@ -182,20 +183,44 @@ async def test_oversized_document_is_indexed_partially(monkeypatch):
     ]
     doc = "ГЛАВА 1. МАТРИЦЫ\n" + "\n".join(p * 3 for p in paragraphs)
 
-    n = await rag.index_material(MID, doc)
-    assert n == 3
+    # сколько чанков в материале без потолка
+    monkeypatch.setattr(rag_module, "MAX_INDEX_TOKENS", 10_000_000)
+    total = await rag.index_material(MID, doc)
+    assert total > 3
 
-    hits = await store.get_chunks(MID)
-    assert len(hits) == 3
+    monkeypatch.setattr(rag_module, "MAX_INDEX_TOKENS", 2_000)
+    n = await rag.index_material(MID2, doc)
+
+    assert 0 < n < total
+    hits = await store.get_chunks(MID2)
+    assert len(hits) == n
     # Осталось начало документа — порядок не нарушен.
     assert "Параграф 0" in hits[0].text
-    assert [h.chunk_id for h in hits] == [f"{MID}:{i:06d}" for i in range(3)]
+    assert [h.chunk_id for h in hits] == [f"{MID2}:{i:06d}" for i in range(n)]
+    # Бюджет токенов выдержан.
+    assert sum(estimate_tokens(h.text) for h in hits) <= 2_000
+
+
+@pytest.mark.asyncio
+async def test_tiny_budget_still_keeps_first_chunk(monkeypatch):
+    """Потолок меньше одного чанка — чанк всё равно один.
+
+    Иначе материал остался бы пустым, и вопросы по нему создать нельзя.
+    """
+    monkeypatch.setattr(rag_module, "MAX_INDEX_TOKENS", 1)
+    rag, store = _make_service()
+    doc = "ГЛАВА 1. МАТРИЦЫ\n" + _body(
+        "Определитель матрицы — это число, которое вычисляется по формуле Лейкса",
+        times=8,
+    )
+    assert await rag.index_material(MID, doc) == 1
+    assert await store.get_chunk_count(MID) == 1
 
 
 @pytest.mark.asyncio
 async def test_document_within_limit_is_indexed_fully(monkeypatch):
     """Материал в пределах потолка индексируется целиком — обрезания нет."""
-    monkeypatch.setattr(rag_module, "MAX_INDEXED_CHUNKS", 3)
+    monkeypatch.setattr(rag_module, "MAX_INDEX_TOKENS", 10_000_000)
     rag, store = _make_service()
     doc = "ГЛАВА 1. МАТРИЦЫ\n" + _body(
         "Определитель матрицы — это число, которое вычисляется по формуле Лейкса",
