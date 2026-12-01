@@ -19,6 +19,21 @@ from app.services.vector_store import (
     normalize_chunk_id,
 )
 
+# Потолок индексации: сколько чанков одного материала попадает в индекс.
+#
+# Зачем: эмбеддинги уходят провайдеру ОДНИМ запросом, а провайдер принимает
+# не больше 300 000 токенов на запрос. Книга на 444 страницы даёт 1713
+# чанков = 574 191 токен -> 400 BadRequest, материал не индексируется вовсе.
+# 600 чанков = ~201 000 токенов (замерено: 574 191 токен на 1713 чанков,
+# то есть ~335 токенов на чанк) — в лимит провайдера укладывается.
+#
+# Что происходит с хвостом: он НЕ индексируется. Материал помечается
+# готовым, но вопросы могут прийти только из начала документа. Это
+# осознанный размен: дешёвый и предсказуемый ingest на книгах в 444 страницы
+# вместо отказа. Покрытие по исходнику видно только по логу индексации —
+# отдельного флага в схеме БД нет.
+MAX_INDEXED_CHUNKS = 600
+
 
 @dataclass
 class RAGAnswer:
@@ -148,7 +163,10 @@ class RAGService:
              (следствие `overlap`) выбрасываются;
           4. эмбеддинги считаются **только по оставшимся** чанкам — не
              тратим запросы на мусор;
-          5. `chunk_id` детерминированный (`<material_id>:<ordinal>`), поэтому
+          5. материал больше `MAX_INDEXED_CHUNKS` чанков обрезается по
+             началу документа — иначе провайдер эмбеддингов отвергает
+             запрос (лимит 300 000 токенов);
+          6. `chunk_id` детерминированный (`<material_id>:<ordinal>`), поэтому
              повторный ingest перезапишет те же строки, а не заведёт дубли.
         """
         mid = str(material_id)
@@ -178,6 +196,13 @@ class RAGService:
         if not kept:
             logger.warning(f"All chunks for material {mid} turned out to be noise")
             return 0
+
+        if len(kept) > MAX_INDEXED_CHUNKS:
+            logger.warning(
+                f"Material {mid}: indexed only first {MAX_INDEXED_CHUNKS} of "
+                f"{len(kept)} chunks — document is too large, the rest is not indexed"
+            )
+            kept = kept[:MAX_INDEXED_CHUNKS]
 
         vectors = await self.embeddings.embed_batch([t for t, _p, _h in kept])
         for ordinal, ((chunk_text, page, heading), vec) in enumerate(zip(kept, vectors)):
