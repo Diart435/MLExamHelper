@@ -14,8 +14,8 @@ tests - тесты
 ### 1. Клонировать репозиторий
 
 ```bash
-git clone https://ssau.saas.sferaplatform.ru/app/sourcecode/api/tp_ivt_team5_2026/tp_ivt_team5_2026.git
-cd tp_ivt_team5_2026
+git clone https://github.com/Diart435/MLExamHelper.git
+cd MLExamHelper
 ```
 
 ### 2. Настроить окружение

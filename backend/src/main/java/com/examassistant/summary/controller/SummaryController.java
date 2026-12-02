@@ -24,7 +24,7 @@ import java.util.List;
 @RequiredArgsConstructor
 @RequestMapping("/api/summary")
 public class SummaryController {
-    private SummaryService summaryService;
+    private final SummaryService summaryService;
 
     @Operation(summary = "Get a summary",
             description = "Returns a summary")
