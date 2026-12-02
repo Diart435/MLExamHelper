@@ -3,6 +3,7 @@ import json
 import re
 from typing import Any, Awaitable, Callable
 
+import httpx
 from openai import APIStatusError
 from openai import AsyncOpenAI
 from openai import BadRequestError
@@ -37,6 +38,11 @@ MAX_TOKENS_JSON = 16384
 # приходил HTTP 402 («can only afford 4415»), а 1024 проходит. Генератору тестов
 # нужен большой бюджет, судье — маленький.
 MAX_TOKENS_SMALL_JSON = 1024
+
+# Бюджет планировщика тем: 30 коротких тем — это ~1 500 токенов. Отдельный
+# лимит, потому что ответ планировщика маленький, а общий MAX_TOKENS_JSON
+# (16 384) на free-модели провайдера упирается в остаток кредита (HTTP 402).
+MAX_TOKENS_PLAN = 2048
 
 # Ретрай. Free-модели у провайдера (RouterAI) периодически отвечают пустым
 # content или choices=None (rate-limit, перегрев провайдера и т.п.) — это
@@ -108,13 +114,42 @@ class _LLMCreditError(RuntimeError):
     """
 
 
+class _LLMTruncatedError(RuntimeError):
+    """Ответ обрезан провайдером по лимиту токенов (finish_reason=length).
+
+    Не транзиентно: обрезка детерминирована лимитом max_tokens, повтор того же
+    запроса обрежется в том же месте. Раньше обрезанный content уходил в
+    парсер JSON и выглядел как «мусор от модели» — а на самом деле это
+    нехватка бюджета.
+    """
+
+
 class LLMClient:
     def __init__(self, model: str | None = None) -> None:
         s = get_settings()
-        self._client = AsyncOpenAI(api_key=s.openrouter_api_key, base_url=s.base_url)
+        self._client = AsyncOpenAI(
+            api_key=s.openrouter_api_key,
+            base_url=s.base_url,
+            # max_retries=0: дефолт SDK (2) молча повторяет упавший запрос ещё
+            # два раза, и каждый повтор — снова долгое ожидание. Ретрай-цикл
+            # ниже (chat/chat_json) уже есть, он логирует и ограничен по числу
+            # попыток.
+            max_retries=0,
+            # Таймауты httpx задаём явно, чтобы поведение не зависело от
+            # дефолтов версии SDK. Это НЕ общий дедлайн запроса: read-таймаут
+            # сбрасывается на каждом прочитанном байте, и при медленном
+            # провайдере запрос висит бесконечно. Общий дедлайн — в
+            # self._request_timeout (asyncio.wait_for в _create).
+            timeout=httpx.Timeout(connect=5.0, read=600.0, write=600.0, pool=600.0),
+        )
         # Явная модель важнее настройки: судьи ходят на отдельную (judge_model),
         # а генератор/планировщик/RAG — на общую LLM_MODEL.
         self._model = model or s.llm_model
+        # Reasoning-эффорт уходит в extra_body: у части моделей скрытый
+        # Chain-of-Thought съедает тот же max_tokens, что и сам ответ.
+        self._reasoning_effort = s.llm_reasoning_effort
+        # Общий дедлайн одного запроса к провайдеру (страховка от зависания).
+        self._request_timeout = s.llm_request_timeout
 
     async def chat(self, user_message: str, system_prompt: str | None = None) -> str:
         """Один вызов LLM с ретраями на транзиентные ошибки.
@@ -134,6 +169,10 @@ class LLMClient:
                     user_message, system_prompt,
                     attempt=f"{attempt}/{_MAX_RETRIES}",
                 )
+            except _LLMTruncatedError:
+                # Обрезка по лимиту токенов детерминирована: повтор тот же
+                # запрос обрежется в том же месте. Проброс сразу.
+                raise
             except _TransientLLMError as e:
                 last_err = e
                 if attempt >= _MAX_RETRIES:
@@ -180,7 +219,9 @@ class LLMClient:
         бюджет упирается в HTTP 402.
 
         Raises:
-            RuntimeError: после исчерпания попыток (parse/validate/transient).
+            RuntimeError: после исчерпания попыток (parse/validate/transient),
+                а также сразу при обрезке ответа по лимиту токенов
+                (finish_reason=length) — повтор там бессмыслен.
             _LLMCreditError: провайдер вернул 402 — ретраить бессмысленно,
                 исключение вылетает сразу.
         """
@@ -203,6 +244,18 @@ class LLMClient:
                 logger.info(f"chat_json: формат {fmt} не поддержан ({e}), ослабляем требования")
                 fmt = _FORMAT_DEGRADE.get(fmt, "plain")
                 continue
+            except _LLMTruncatedError as e:
+                # Обрезка по лимиту токенов — детерминирована: тот же запрос
+                # обрежется в том же месте, повтор бессмыслен. Выходим сразу
+                # с понятным сообщением, а не «JSON parse failed».
+                logger.warning(
+                    f"chat_json: ответ обрезан по лимиту токенов "
+                    f"(attempt {attempt}/{max_retries}): {e}"
+                )
+                raise RuntimeError(
+                    f"chat_json failed after {attempt} attempts (model={self._model}): "
+                    f"ответ обрезан провайдером по лимиту токенов ({e})"
+                ) from e
             except _TransientLLMError as e:
                 last_err = e
                 logger.warning(
@@ -270,7 +323,8 @@ class LLMClient:
         повторно и с каким system prompt.
 
         Бросает _UnsupportedResponseFormat, если провайдер отверг формат ответа,
-        _LLMCreditError на 402 и _TransientLLMError на остальных сбоях.
+        _LLMCreditError на 402, _LLMTruncatedError при обрезке по лимиту
+        токенов и _TransientLLMError на остальных сбоях.
         """
         if max_tokens is None:
             max_tokens = MAX_TOKENS if fmt == "plain" else MAX_TOKENS_JSON
@@ -291,6 +345,12 @@ class LLMClient:
         elif fmt == "json_object":
             kwargs["response_format"] = {"type": "json_object"}
 
+        # Reasoning-эффорт уходит в extra_body: OpenAI-совместимый SDK не знает
+        # про этот параметр, но провайдер его разбирает.
+        effort = getattr(self, "_reasoning_effort", None)
+        if effort:
+            kwargs["extra_body"] = {"reasoning_effort": effort}
+
         # Подробные логи: владелец хочет видеть в docker logs всё, что уходит
         # в LLM. Тексты логируются как АРГУМЕНТ ("{}", значение), а не как
         # шаблон: loguru подставляет {} только по переданным аргументам, и
@@ -299,7 +359,8 @@ class LLMClient:
         if verbose:
             attempt_part = f" attempt={attempt}" if attempt else ""
             logger.info(
-                f"[LLM] → model={self._model} fmt={fmt} max_tokens={max_tokens}{attempt_part}"
+                f"[LLM] → model={self._model} fmt={fmt} max_tokens={max_tokens}"
+                f"{attempt_part} reasoning_effort={effort}"
             )
             logger.info("[LLM] system: {}", system_prompt)
             logger.info("[LLM] user: {}", user_message)
@@ -307,14 +368,15 @@ class LLMClient:
                 logger.info("[LLM] schema: {}", _dump_json(schema))
 
         try:
-            resp = await self._client.chat.completions.create(**kwargs)
-        except BadRequestError as e:
-            # 400 — провайдер не понял запрос. Чаще всего это неподдерживаемый
-            # формат ответа, а не «неверный ключ»: разбираемся пониже уровнем.
-            # Важно: BadRequestError — подкласс APIStatusError, поэтому эта
-            # ветка должна стоять ПЕРЕД общей веткой APIStatusError.
-            self._log_error(verbose, "unsupported_response_format", e)
-            raise _UnsupportedResponseFormat(f"{type(e).__name__}: {e}") from e
+            resp = await self._create(kwargs, verbose)
+        except _UnsupportedResponseFormat:
+            # Провайдер отверг формат ответа — деградация формата должна
+            # сработать, а не превратиться в транзиентную ошибку.
+            raise
+        except _TransientLLMError:
+            # Уже готовая транзиентная ошибка (например, таймаут дедлайна) —
+            # не переупаковываем, чтобы текст остался читаемым.
+            raise
         except APIStatusError as e:
             # 402 — не хватило кредита (в openai SDK нет PaymentRequiredError,
             # поэтому сверяем status_code). Это не сетевой сбой: повторять
@@ -336,6 +398,20 @@ class LLMClient:
                 f"{_summarize_error(dump)}"
             )
 
+        # Обрезка по лимиту токенов ловится ДО разбора content: обрезанный
+        # JSON выглядит как «мусор от модели», а на самом деле это нехватка
+        # бюджета токенов. Отдельное исключение, потому что повтор того же
+        # запроса обрежется в том же месте.
+        finish_reason = getattr(resp.choices[0], "finish_reason", None)
+        if finish_reason == "length":
+            dump = _safe_dump(resp)
+            self._log_error(verbose, "truncated", dump)
+            raise _LLMTruncatedError(
+                f"ответ обрезан провайдером по лимиту токенов "
+                f"(finish_reason=length, max_tokens={max_tokens}, "
+                f"model={self._model}) — увеличьте бюджет или уменьшите объём задачи"
+            )
+
         content = (resp.choices[0].message.content or "").strip()
         if not content:
             dump = _safe_dump(resp)
@@ -348,6 +424,68 @@ class LLMClient:
         if verbose:
             self._log_response(resp, content)
         return content
+
+    # ------------------------------------------------------------------
+    #  Вызов провайдера
+    # ------------------------------------------------------------------
+
+    async def _create(self, kwargs: dict[str, Any], verbose: bool) -> Any:
+        """Запрос к провайдеру с обработкой 400 на незнакомый параметр.
+
+        `reasoning_effort` поддерживают не все провайдеры/модели: такой
+        отвечает 400. Если провайдер отверг именно его — повторяем запрос без
+        него (один раз за вызов). Остальные 400 (например, неподдерживаемый
+        `response_format`) уходят дальше как _UnsupportedResponseFormat, чтобы
+        деградация json_schema → json_object → plain не сломалась.
+
+        Каждый фактический запрос (включая повтор без reasoning_effort)
+        ограничен общим дедлайном self._request_timeout: провайдер может
+        подливать байты минутами, и httpx-read-таймаут при этом не срабатывает
+        (он сбрасывается на каждом чтении). Таймаут — транзиентная ошибка, её
+        переживёт ретрай-цикл.
+        """
+        try:
+            return await self._create_with_deadline(kwargs)
+        except BadRequestError as e:
+            body = str(e).lower()
+            mentions_reasoning = "reasoning" in body
+            if mentions_reasoning and "extra_body" in kwargs:
+                self._log_error(verbose, "reasoning_effort_unsupported", e)
+                logger.info(
+                    "[LLM] провайдер не принял reasoning_effort — "
+                    "повторяем запрос без него"
+                )
+                kwargs = {k: v for k, v in kwargs.items() if k != "extra_body"}
+                try:
+                    return await self._create_with_deadline(kwargs)
+                except BadRequestError as e2:
+                    # Повтор без reasoning_effort тоже отвергнут — значит
+                    # провайдер не понял сам запрос (например, response_format).
+                    self._log_error(verbose, "unsupported_response_format", e2)
+                    raise _UnsupportedResponseFormat(f"{type(e2).__name__}: {e2}") from e2
+            # 400 — провайдер не понял запрос. Чаще всего это неподдерживаемый
+            # формат ответа, а не «неверный ключ»: разбираемся пониже уровнем.
+            # Важно: BadRequestError — подкласс APIStatusError, поэтому эта
+            # ветка должна стоять ПЕРЕД общей веткой APIStatusError.
+            self._log_error(verbose, "unsupported_response_format", e)
+            raise _UnsupportedResponseFormat(f"{type(e).__name__}: {e}") from e
+
+    async def _create_with_deadline(self, kwargs: dict[str, Any]) -> Any:
+        """Один запрос к провайдеру под общим дедлайном (asyncio.wait_for).
+
+        Таймаут превращается в _TransientLLMError: провайдер мог просто
+        «задуматься», повтор имеет смысл, а «зависший» ответ — нет.
+        """
+        timeout = getattr(self, "_request_timeout", None) or 300
+        try:
+            return await asyncio.wait_for(
+                self._client.chat.completions.create(**kwargs),
+                timeout=timeout,
+            )
+        except asyncio.TimeoutError as e:
+            raise _TransientLLMError(
+                f"LLM не ответил за {timeout} с (model={self._model})"
+            ) from e
 
     # ------------------------------------------------------------------
     #  Подробные логи вызова LLM
@@ -371,17 +509,23 @@ class LLMClient:
         except Exception:
             pass
 
-        prompt_tokens = completion_tokens = None
+        prompt_tokens = completion_tokens = reasoning_tokens = None
         usage = getattr(resp, "usage", None)
         if usage is not None:
             prompt_tokens = getattr(usage, "prompt_tokens", None)
             completion_tokens = getattr(usage, "completion_tokens", None)
+            # completion_tokens_details есть не у всех провайдеров — тогда None.
+            details = getattr(usage, "completion_tokens_details", None)
+            if details is not None:
+                reasoning_tokens = getattr(details, "reasoning_tokens", None)
 
         logger.info(
-            "[LLM] ← finish_reason={} prompt_tokens={} completion_tokens={} chars={}",
+            "[LLM] ← finish_reason={} prompt_tokens={} completion_tokens={} "
+            "reasoning_tokens={} chars={}",
             finish_reason,
             prompt_tokens,
             completion_tokens,
+            reasoning_tokens,
             len(content),
         )
         logger.info("[LLM] response: {}", content)

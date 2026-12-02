@@ -16,44 +16,43 @@
 одного правила и синхронизировать их.
 
 Логика:
-  1. Считаем объём материала (RAGService.material_volume): страницы, чанки и
-     символы. Число чанков выбирает путь сбора, а объём — размер теста:
-       - материал влезает в контекст целиком (≤ MAX_CONTEXT_CHUNKS чанков) —
-         берём его весь и работаем как раньше;
-       - материал больше — идём через map-reduce (services/test_facts.py):
-         LLM выписывает проверяемые факты по ВСЕМУ документу, темы берём оттуда
-         же. Иначе «первые N чанков» — это меньше трети лекции, и вопросы
-         получаются однобокими.
-  2. Собираем текстовый «дайджест» с разделителями; каждый чанк помечен
-     короткой меткой («C7»), по ней вопрос привязывается к источнику.
-  3. Размер теста считает КОД по объёму материала (services/test_size.py): число
-     страниц → число вопросов по таблице владельца (1 страница → 3 вопроса,
-     2 → 5, 5 → 10, 10 → 15, 50 → 30, 100 → 30; промежуточные — линейно).
-     Модель размер не выбирает. Планировщик (services/test_planner.py) зовётся
-     только за ТЕМАМИ: «по каким темами спросить это число вопросов» (темы идут
-     группами: 3-4 вопроса на тему).
-  4. Считаем микс (question_mix) и раскладываем типы по вопросам (spread_types),
-     чтобы они чередувались, а не шли блоками. Порядок ТЕМ перемешиваем
-     (interleave_topics), чтобы вопросы по одной теме не стояли рядом.
-  5. LLMClient.chat_json() с промптом и JSON Schema: ровно N вопросов нужных типов.
-  6. Если LLM вернула неверный микс — ещё одна попытка с уточняющим промптом.
-  7. Микс может ДЕГРАДИРОВАТЬ вниз по лестнице open_answer → multi_choice →
+  1. Размер теста выбирает **код** по объёму материала
+     (`services/test_size.py`: страницы → вопросы, границы 1..30). Backend в
+     выборе размера не участвует — в payload'е задачи числа вопросов нет.
+  2. Отбираем ровно N чанков из материала (`services/chunk_selection.py`):
+     окна со случайными разрывами по всему документу. В контекст уходит
+     ровно N блоков — ни больше (дорого), ни меньше (нечем спрашивать).
+     Если материала меньше, чем просили, — вопросов столько, сколько есть.
+  3. Планировщик (`services/test_planner.py`) даёт **тему на каждый блок**:
+     тема *i* — к блоку *i*.
+  4. Пары (блок, тема) перемешиваем — соседние чанки обычно об одном разделе,
+     а два вопроса подряд об одном разделе — брак качества.
+  5. Считаем микс (question_mix) и раскладываем типы по вопросам (spread_types),
+     чтобы они чередувались, а не шли блоками.
+  6. LLMClient.chat_json() с промптом и JSON Schema: ровно N вопросов нужных типов.
+     Метка блока-источника перезаписывается **позиционно**: вопрос *i*
+     привязан к своему блоку, даже если модель указала другой.
+  7. Если LLM вернула неверный микс — ещё одна попытка с уточняющим промптом.
+  8. Микс может ДЕГРАДИРОВАТЬ вниз по лестнице open_answer → multi_choice →
      single_choice: если из материала не получается содержательный открытый
      вопрос, вопрос заменяется закрытым по сути. Такой микс принимается (с
      подробным логом), потому что тест без вопросов хуже, чем тест с другим
      составом. Расхождение, которое НЕ объясняется сдвигом по лестнице (например
      модель навыдумала больше open_answer, чем просили) — ошибка модели, а не
      «материал не тянет»: вторая попытка, затем ValueError.
-  8. Число вариантов ответа ограничено MAX_OPTIONS (5) в трёх местах: в промпте,
+  9. Число вариантов ответа ограничено MAX_OPTIONS (5) в трёх местах: в промпте,
      в JSON Schema (maxItems) и детерминированной проверкой ответа. Обрезать
      лишние варианты нельзя — сдвинется answer_key.correct_index.
+
+Два вызова LLM на тест — планировщик и генератор — сколько бы ни было чанков
+в материале. Раньше на больших материалах был map-reduce: ~125 вызовов LLM и
+около миллиона prompt-токенов на один тест.
 
 Никаких обращений к Redis, MinIO, файлам — сервис чистый и тестируется в юнитах.
 """
 
 from __future__ import annotations
 
-import heapq
 import json
 import math
 import random
@@ -66,7 +65,6 @@ from app.contracts import CreateTestTask, Test, TestQuestion
 from app.services.llm import LLMClient, payloads_enabled
 from app.services.option_order import shuffle_answer_options
 from app.services.rag import ChunkRef, RAGService
-from app.services.test_facts import Fact, collect_facts
 from app.services.test_planner import plan_test
 from app.services.test_size import pages_for_material, questions_for_pages
 
@@ -117,16 +115,6 @@ _DIFFICULTY_TEXT: dict[str, str] = {
 
 # Первая попытка + одна догенерация с уточнением.
 _MAX_GENERATION_ATTEMPTS = 2
-
-# Сколько чанков материала влезает в контекст целиком. Пока материал меньше
-# этой границы — он уходит в LLM как есть. Больше — включается map-reduce:
-# «первые N чанков» большой лекции покрывают меньше трети материала, и тест
-# получается однобоким.
-#
-# 120 чанков ≈ 32 000 токенов при окне модели в 1 048 576 — ограничивает не
-# окно, а MAX_QUESTIONS (всё равно больше 30 вопросов не нужно) и качество:
-# чем больше текста в одном запросе, тем сильнее «размытость внимания».
-MAX_CONTEXT_CHUNKS = 120
 
 # Сколько вариантов ответа допустимо в одном вопросе. Пять — потолок: больше
 # вариантов студент не осилит, а качество вариантов падает (лишние «правдоподобные
@@ -199,7 +187,7 @@ def spread_types(counts: dict[str, int]) -> list[str]:
     раньше (single_choice → multi_choice → open_answer): раскладка ТИПОВ
     детерминирована — один и тот же набор вопросов всегда разложится по типам
     одинаково. Порядок ТЕМ, наоборот, перемешивается при каждом запуске
-    (`interleave_topics`): заказчик просит, чтобы повторный тест по тому же
+    (пары «блок + тема»): заказчик просит, чтобы повторный тест по тому же
     материалу отличался от предыдущего.
 
     Returns:
@@ -223,85 +211,6 @@ def spread_types(counts: dict[str, int]) -> list[str]:
         given[best_type] += 1
         order.append(best_type)
     return order
-
-
-def interleave_topics(topics: list[str], rng: random.Random | None = None) -> list[str]:
-    """Перемешать темы так, чтобы соседние темы НЕ совпадали.
-
-    Тема «Сортировка» × 4 подряд читается как один развёрнутый вопрос — плохо.
-    Поэтому список тем (длиной N, темы повторяются: по одной строке на вопрос)
-    переставляется так, чтобы рядом стояли разные темы.
-
-    Перемешивание СЛУЧАЙНОЕ и разное при каждом запуске: заказчик просит, чтобы
-    повторный тест по тому же материалу давал другие вопросы и, возможно, по
-    другим темам. Детерминированной остаётся только раскладка ТИПОВ вопросов
-    (`spread_types`), а не порядок тем.
-
-    Алгоритм — жадная раскладка по остатку (max-heap):
-
-      - каждый раз берётся тема, которой осталось больше всего неиспользованных
-        вхождений;
-      - если она совпадает с предыдущей поставленной, она откладывается, а
-        вместо неё берётся следующая по частоте (отложенная вернётся в очередь);
-      - раскладка корректна всегда, когда это возможно в принципе: если одна
-        тема занимает больше половины списка, соседних различий не существует,
-        и остаётся лучшее из возможного.
-
-    Args:
-        topics: список тем (может содержать повторы — это норма).
-        rng: генератор случайных чисел; по умолчанию новый `random.Random()`,
-             то есть каждый вызов даёт свою перестановку. В тестах можно
-             зафиксировать seed.
-
-    Returns:
-        Перестановка `topics` той же длины.
-    """
-    if not topics:
-        return []
-    rng = rng or random.Random()
-
-    n = len(topics)
-    counts: dict[str, int] = {}
-    for topic in topics:
-        counts[topic] = counts.get(topic, 0) + 1
-
-    if len(counts) < 2:
-        # Все темы одинаковые — переставлять нечего.
-        return list(topics)
-
-    # Куча: (-остаток, порядковый номер, тема). Отрицательный остаток — чтобы
-    # max-heap доставал тему с наибольшим числом неиспользованных вхождений.
-    items = list(counts.items())
-    rng.shuffle(items)  # при равных остатках выбор случайный — отсюда разнобой
-    heap: list[tuple[int, int, str]] = [
-        (-count, idx, topic) for idx, (topic, count) in enumerate(items)
-    ]
-    heapq.heapify(heap)
-
-    result: list[str] = []
-    last: str | None = None
-    while len(result) < n and heap:
-        neg, idx, topic = heapq.heappop(heap)
-        if topic == last and heap:
-            # Совпало с предыдущей темой — откладываем её и берём следующую.
-            neg2, idx2, topic2 = heapq.heappop(heap)
-            result.append(topic2)
-            last = topic2
-            neg2 += 1
-            if neg2 < 0:
-                heapq.heappush(heap, (neg2, idx2, topic2))
-            heapq.heappush(heap, (neg, idx, topic))
-            continue
-        result.append(topic)
-        last = topic
-        neg += 1
-        if neg < 0:
-            heapq.heappush(heap, (neg, idx, topic))
-
-    # На случай неучтённого остатка (не должно случаться) — дополняем.
-    if len(result) < n:
-        result.extend(topics[: n - len(result)])
-    return result
 
 
 def _count_types(questions: list[TestQuestion]) -> dict[str, int]:
@@ -395,24 +304,23 @@ def _correct_positions(
 def _plan_lines(
     types: list[str],
     topics: list[str] | None,
-    facts: list[Fact] | None = None,
+    chunk_refs: list[str] | None = None,
 ) -> str:
-    """Строки плана для промпта: номер, тип, тема, опорный факт.
+    """Строки плана для промпта: номер, тип, тема, метка блока-источника.
 
-    Факт — только на map-пути (материал больше контекста): там план собран из
-    фактов, выписанных по всему документу, и вопрос строй именно по факту.
-    Блок в скобках — метка блока-источника: на неё вопрос и ссылается в
-    `source_chunk_ref`.
+    Метка блока — это `source_chunk_ref` вопроса: код перезаписывает её
+    позиционно (вопрос *i* → блок *i*), но модель должна знать, из какого
+    блока строить вопрос, иначе она возьмёт тему из другого места.
     """
     lines: list[str] = []
     for i, qtype in enumerate(types, start=1):
         topic = topics[i - 1] if topics and i - 1 < len(topics) else None
-        fact = facts[i - 1] if facts and i - 1 < len(facts) else None
+        ref = chunk_refs[i - 1] if chunk_refs and i - 1 < len(chunk_refs) else None
         head = f"{i}. [{qtype}]"
         if topic:
             head += f" тема: «{topic}»"
-        if fact is not None:
-            head += f" | факт: {fact.text} (блок {fact.chunk_ref})"
+        if ref:
+            head += f" | блок {ref}"
         lines.append(head)
     return "\n".join(lines)
 
@@ -484,7 +392,7 @@ def _system_prompt(
     difficulty: str,
     types: list[str],
     topics: list[str] | None,
-    facts: list[Fact] | None = None,
+    chunk_refs: list[str] | None = None,
 ) -> str:
     difficulty_text = _DIFFICULTY_TEXT.get(difficulty, "")
     example = {
@@ -492,14 +400,9 @@ def _system_prompt(
         "questions": _example_questions(types, topics),
     }
     plan_head = (
-        f"Вопросов ровно {num_questions}. У каждого вопроса своя тема и свой опорный факт — "
+        f"Вопросов ровно {num_questions}. У каждого вопроса своя тема и свой блок-источник — "
         f"не меняй тему, не добавляй вопросов сверх плана. "
-        f"Вопрос строй по своему факту, а source_chunk_ref укажи на блок из скобок."
-        if facts
-        else (
-            f"Вопросов ровно {num_questions}. У каждого вопроса своя тема — "
-            f"не меняй тему, не добавляй вопросов сверх плана."
-        )
+        f"Вопрос строй по своей теме и своему блоку, а source_chunk_ref укажи на блок из плана."
     )
     return f"""\
 Ты — преподаватель, составляющий тест по учебным материалам.
@@ -507,7 +410,7 @@ def _system_prompt(
 === ПЛАН ТЕСТА ===
 {plan_head}
 
-{_plan_lines(types, topics, facts)}
+{_plan_lines(types, topics, chunk_refs)}
 
 === ЧТО ЭТО ЗА ТИПЫ ===
 - single_choice: 4 варианта ответа, правильный РОВНО ОДИН, его индекс 0..3 → \
@@ -556,13 +459,15 @@ reference_answer — полный эталон.
 Обязательно для каждого типа вопроса.
 10. key_points — для open_answer это 2-4 опорных пункта, по которым ответ студента будут \
 сверять; для single_choice и multi_choice — пустой массив [].
-11. source_chunk_ref — метка блока, из которого взят вопрос, РОВНО как она помечена в \
-тексте материала (например «C7»). Метка стоит в квадратных скобках в начале блока. \
+11. source_chunk_ref — метка блока ИЗ СВОЕЙ СТРОКИ ПЛАНА. У вопроса №i в плане \
+указана своя метка блока (например «C7») — вопрос строится ТОЛЬКО по этому блоку, и \
+source_chunk_ref = именно эта метка. Метка стоит в квадратных скобках в начале блока \
+в тексте материала. \
 Поле обязательное: null не допускается — у каждого вопроса есть блок-источник. \
 В сам текст вопроса метку не вставляй.
-12. Порядок вопросов в ответе — ровно как в плане. Темы в плане идут вперемешку, чтобы
-    вопросы по одной теме не стояли рядом: тему вопроса не меняй, но и не собирай
-    однотипные вопросы в кучу.
+12. Порядок вопросов в ответе — ровно как в плане: вопрос №1 — это первая строка плана, \
+вопрос №2 — вторая, и так далее. Тему и блок из плана не меняй: вопрос строится по \
+своей теме ИЗ СВОЕГО блока.
 13. Правильный вариант не привязывай к позиции — он должен выглядеть так же, как \
 остальные. В answer_key.explanation не называй вариант буквой или номером \
 («вариант Б», «третий вариант»): объясняй смысл ответа.
@@ -722,16 +627,15 @@ def _question_schema(
 class _Plan:
     """План генерации: что показываем LLM и по чему строим тест.
 
-    `path` — "fast" (материал влезает в контекст целиком) или "map-reduce"
-    (материал больше контекста: факты собраны по всему документу, а в
-    контекст попали только блоки-источники этих фактов).
+    `chunk_refs` — метка блока-источника **по одному на вопрос**: вопрос *i*
+    привязан к блоку `chunk_refs[i]`. Метки переставлены вместе с темами
+    (пары перемешаны), но дайджест остаётся в порядке документа — метки в нём
+    те же, просто в своём порядке.
 
-    `facts` — на map-пути по одному факту на вопрос (тема + блок-источник),
-    на fast-пути пусто: там темы пришли из планировщика, а фактов нет.
+    `topics` — тема по одной на вопрос, параллельно `chunk_refs`.
 
-    `pages` и `chars` — объём материала, по которому КОД посчитал размер
-    теста. Заполняются обоими путями, чтобы лог был полным: видно, из какого
-    объёма выросло число вопросов.
+    `pages` и `chars` — объём материала. В лог идут всегда: видно, из чего
+    считался размер (в legacy-ветке — по объёму).
     """
 
     __test__ = False  # не pytest-класс
@@ -740,37 +644,9 @@ class _Plan:
     digest: str
     num_questions: int
     topics: list[str] | None
-    path: str
-    facts: list[Fact]
+    chunk_refs: list[str]
     pages: int
     chars: int
-
-
-def _trim_facts(facts: list[Fact], limit: int) -> list[Fact]:
-    """Оставить `limit` фактов, не сломав распределение по темам.
-
-    Факты приходят уже перетасованными (темы чередуются), поэтому простое
-    `facts[:limit]` может оставить одни темы. Обходим темы по кругу: сначала
-    по одному факту каждой темы, потом по второму и так далее.
-    """
-    if limit >= len(facts):
-        return facts
-    buckets: dict[str, list[Fact]] = {}
-    for fact in facts:
-        buckets.setdefault(fact.topic, []).append(fact)
-    out: list[Fact] = []
-    while len(out) < limit:
-        added = False
-        for topic in list(buckets):
-            if not buckets[topic]:
-                continue
-            out.append(buckets[topic].pop(0))
-            added = True
-            if len(out) == limit:
-                break
-        if not added:
-            break
-    return out
 
 
 class TestGenerator:
@@ -780,122 +656,86 @@ class TestGenerator:
         rag: RAGService | None = None,
         llm: LLMClient | None = None,
         rng: random.Random | None = None,
+        seed: int | None = None,
     ) -> None:
         self.rag = rag or RAGService()
         self.llm = llm or LLMClient()
-        self.rng = rng or random.Random()
+        # Сид выбирается один раз на прогон и логируется: с ним тот же набор
+        # окон чанков и тот же порядок вопросов. Из `test_id` сид НЕ
+        # выводится — иначе два теста по одному материалу были бы одинаковыми,
+        # а это ровно то, что заказчик просил убрать.
+        if rng is None:
+            self.seed = seed if seed is not None else random.getrandbits(64)
+            self.rng = random.Random(self.seed)
+        else:
+            self.rng = rng
+            self.seed = seed
 
     # ---- сбор контекста --------------------------------------------------
 
     async def _plan_context(self, task: CreateTestTask) -> "_Plan":
-        """Решить, как собирать контекст: целиком или через map-reduce.
+        """Собрать контекст под размер теста.
 
-        Объём материала снимается ОДНИМ вызовом `RAGService.material_volume`:
-        из него берутся и число чанков (порог пути), и объём в страницах/символах
-        (из него код считает размер теста). Два запроса к хранилищу были бы
-        избыточны — объём и так считается целиком.
+        Размер выбирает **код** по объёму материала
+        (`test_size.questions_for_pages`): страницы → вопросы по таблице
+        владельца, границы 1..30. Backend в выборе размера не участвует —
+        в payload'е задачи числа вопросов нет.
 
-        Порог — `MAX_CONTEXT_CHUNKS` чанков на все материалы. Материал
-        помещается — отдаём его целиком. Не помещается — идём через map-reduce:
-        сначала факты по всему документу, потом тест по ним.
+        `task.num_questions` — внутреннее поле (прямые вызовы генератора и
+        тесты); в payload'е его нет, поэтому в проде оно всегда None.
+
+        Бюджет контекста — ровно N блоков, по одному на вопрос. Материал
+        больше N чанков режется **окнами со случайными разрывами по всему
+        документу** (`services/chunk_selection.py`): не префиксом (тогда в тест
+        попадает только начало лекции) и не всем подряд (тогда дорого).
+        Повторный прогон по тому же материалу берёт другие окна — тесты
+        получаются разными.
+
+        Материал меньше N — вопросов столько, сколько есть блоков: добивать
+        нечем, и «пофиг нам мнение человека».
         """
         volume = await self.rag.material_volume(task.material_ids)
         pages = pages_for_material(volume.pages, volume.chars)
-        if volume.chunks <= MAX_CONTEXT_CHUNKS:
-            return await self._plan_from_context(task, pages, volume.chars)
-        logger.info(
-            f"TestGenerator: материалы — {volume.chunks} чанков "
-            f"(больше {MAX_CONTEXT_CHUNKS}), идём через map-reduce"
+        requested = (
+            task.num_questions
+            if task.num_questions is not None
+            else questions_for_pages(pages)
         )
-        return await self._plan_from_facts(task, pages, volume.chars)
-
-    async def _plan_from_context(
-        self, task: CreateTestTask, pages: int, chars: int,
-    ) -> "_Plan":
-        """Материал влезает в контекст целиком — отдаём его как есть.
-
-        Размер теста — функция объёма материала: `questions_for_pages(pages)`.
-        Планировщик (`test_planner.plan_test`) зовётся только за ТЕМАМИ — их он
-        и даёт, число вопросов он не выбирает.
-        """
-        context = await self.rag.context_for_materials(
-            task.material_ids, max_chunks_total=MAX_CONTEXT_CHUNKS,
+        context = await self.rag.select_chunks_for_materials(
+            task.material_ids, requested, self.rng,
         )
+        if not context:
+            raise ValueError("no context retrieved for given material_ids")
+
+        flat = [c for _mid, chunks in context for c in chunks]
+        num_questions = len(flat)
         digest = _format_digest(context)
-        topics: list[str] | None = None
-        if task.num_questions is None:
-            num_questions = questions_for_pages(pages)
-            plan = await plan_test(self.llm, digest, num_questions)
-            # Темы перемешиваем: вопросы по одной теме не должны стоять рядом.
-            topics = interleave_topics(plan.topics)
-        else:
-            num_questions = task.num_questions
+
+        # Планировщик даёт ТЕМУ на каждый блок: тема i — к блоку i.
+        plan = await plan_test(self.llm, digest, num_questions)
+
+        # Пары (блок, тема) перемешиваем: соседние чанки обычно об одном
+        # разделе, а два вопроса подряд об одном разделе — брак качества.
+        # Перемешиваются ВМЕСТЕ: тема не должна уехать от своего блока.
+        order = list(range(num_questions))
+        self.rng.shuffle(order)
+        chunk_refs = [flat[i].ref for i in order]
+        topics = [plan.topics[i] for i in order]
+
+        logger.info(
+            f"TestGenerator: seed={self.seed}, материалов={len(task.material_ids)}, "
+            f"запрошено вопросов={requested}, отобрано блоков={num_questions} "
+            f"(всего чанков={volume.chunks})"
+        )
+
         return _Plan(
             context=context,
             digest=digest,
             num_questions=num_questions,
             topics=topics,
-            path="fast",
-            facts=[],
+            chunk_refs=chunk_refs,
             pages=pages,
-            chars=chars,
-        )
-
-    async def _plan_from_facts(
-        self, task: CreateTestTask, pages: int, chars: int,
-    ) -> "_Plan":
-        """Материал больше контекста — собираем факты по всему документу.
-
-        Map-фаза (`test_facts.collect_facts`) разбирает ВСЕ блоки материала и
-        выписывает проверяемые факты; reduce выбирает из них не больше
-        `max_facts` так, чтобы темы шли по 3-4 вопроса и не стояли рядом.
-
-        В контекст генератора попадают только блоки-источники этих фактов:
-        в промпте ровно столько текста, сколько нужно, и ни блока «про
-        запас». Размер теста — по объёму материала, как и на fast-пути;
-        планировщик на этом пути не зовём: он смотрел бы на обрезанный контекст и
-        не увидел бы материала целиком.
-
-        Итоговый размер — `len(facts)`: фактов может оказаться меньше, чем
-        положено по объёму, и добивать их нечем.
-        """
-        all_context = await self.rag.all_chunks_for_materials(task.material_ids)
-        flat = [c for _mid, chunks in all_context for c in chunks]
-        if not flat:
-            raise ValueError("no context retrieved for given material_ids")
-        num_questions = (
-            task.num_questions
-            if task.num_questions is not None
-            else questions_for_pages(pages)
-        )
-        try:
-            factset = await collect_facts(self.llm, flat, max_facts=num_questions)
-        except RuntimeError as e:
-            raise ValueError(f"failed to collect facts from material: {e}") from e
-
-        facts = list(factset.facts)
-        if task.num_questions is not None and task.num_questions < len(facts):
-            facts = _trim_facts(facts, task.num_questions)
-        if not facts:
-            raise ValueError("no facts collected from material")
-
-        used = {f.chunk_ref for f in facts}
-        context = [
-            (mid, [c for c in chunks if c.ref in used])
-            for mid, chunks in all_context
-        ]
-        context = [(mid, chunks) for mid, chunks in context if chunks]
-        return _Plan(
-            context=context,
-            digest=_format_digest(context),
-            num_questions=len(facts),
-            # Темы уже перемешаны в reduce-фазе (соседние темы различаются) —
-            # второй раз перемешивать нельзя, иначе тема уедет от своего факта.
-            topics=[f.topic for f in facts],
-            path="map-reduce",
-            facts=facts,
-            pages=pages,
-            chars=chars,
+            chars=volume.chars,
         )
 
     async def generate(self, task: CreateTestTask) -> Test:
@@ -919,14 +759,15 @@ class TestGenerator:
             raise ValueError("no context retrieved for given material_ids")
 
         # Метки блоков: LLM выбирает источник вопроса из этого списка, мы
-        # разворачиваем метку в настоящий chunk_id.
-        chunk_refs = [c.ref for _mid, chunks in plan.context for c in chunks]
+        # разворачиваем метку в настоящий chunk_id. Порядок меток в плане —
+        # по вопросам: у вопроса i своя метка `plan.chunk_refs[i]`.
+        labels = [c.ref for _mid, chunks in plan.context for c in chunks]
         ref_to_chunk = {c.ref: c.chunk_id for _mid, chunks in plan.context for c in chunks}
 
         counts = question_mix(plan.num_questions, task.difficulty)
         types = spread_types(counts)
         sys_prompt = _system_prompt(
-            plan.num_questions, task.difficulty, types, plan.topics, plan.facts
+            plan.num_questions, task.difficulty, types, plan.topics, plan.chunk_refs
         )
         base_prompt = (
             f"Название теста: {task.title}\n\n"
@@ -940,9 +781,9 @@ class TestGenerator:
         )
 
         logger.info(
-            f"TestGenerator: materials={task.material_ids}, path={plan.path}, "
+            f"TestGenerator: materials={task.material_ids}, "
             f"num_questions={plan.num_questions}, difficulty={task.difficulty}, "
-            f"chunks={len(chunk_refs)}, "
+            f"chunks={len(labels)}, "
             f"mix={counts['single_choice']} single_choice + "
             f"{counts['multi_choice']} multi_choice + "
             f"{counts['open_answer']} open_answer"
@@ -956,7 +797,7 @@ class TestGenerator:
                     validator=Test.from_dict,
                     system_prompt=sys_prompt,
                     max_retries=2,
-                    schema=_question_schema(plan.num_questions, counts, chunk_refs),
+                    schema=_question_schema(plan.num_questions, counts, labels),
                 )
             except RuntimeError as e:
                 # chat_json исчерпал попытки: LLM вернула невалидный JSON
@@ -969,16 +810,15 @@ class TestGenerator:
                 test.title = task.title
 
             for i, q in enumerate(test.questions):
-                # На map-пути у вопроса есть свой факт, а у факта — свой
-                # блок-источник. Если модель сослалась на другой блок,
-                # привязываем к блоку факта: вопрос построен из факта, и
-                # модель могла перепутать метку.
-                expected = plan.facts[i].chunk_ref if i < len(plan.facts) else None
+                # У вопроса в плане свой блок-источник: тема i и блок i идут
+                # вместе. Если модель сослалась на другой блок — привязываем к
+                # блоку плана: модель могла перепутать метку.
+                expected = plan.chunk_refs[i] if i < len(plan.chunk_refs) else None
                 if expected and (q.source_chunk_ref or "") != expected:
                     logger.warning(
                         f"TestGenerator: вопрос {i + 1} сослался на блок "
-                        f"{q.source_chunk_ref!r}, а его факт — из {expected!r}; "
-                        f"привязываем к блоку факта"
+                        f"{q.source_chunk_ref!r}, а по плану — {expected!r}; "
+                        f"привязываем к блоку плана"
                     )
                     q.source_chunk_ref = expected
                 # Метка блока → настоящий chunk_id. Неизвестная метка (LLM

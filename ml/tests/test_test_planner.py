@@ -1,21 +1,25 @@
 """Тесты планировщика ТЕМ теста (services/test_planner.py).
 
 Планировщик отвечает ДО генерации: по каким темам спросить известное число
-вопросов. Размер он НЕ выбирает — число приходит из кода (`test_size.py`),
-поэтому у планировщика в схеме ответа нет поля `num_questions`, а в ответе
-модели это поле просто игнорируется.
+вопросов. Размер он НЕ выбирает — число приходит от пользователя
+(`CreateTestTask.num_questions`), поэтому у планировщика в схеме ответа нет
+поля `num_questions`, а в ответе модели это поле просто игнорируется.
+
+Планировщик работает по **ровно N выбранных блоков** и отвечает **ровно N тем**:
+тема *i* — к блоку *i*. Отсюда главное в схеме: `minItems = maxItems = N`.
 
 Проверяем:
   - размер берётся ИЗ КОДА: `plan_test(llm, digest, N)` возвращает план на N
     вопросов, даже если модель ответила «num_questions: 99»;
   - `TestPlan.from_dict(d, N)` берёт N из аргумента и клампит его в 1..30;
-  - схема ответа модели содержит только `topics` — второго источника правды
-    о размере быть не должно;
-  - промпт планировщика просит темы для заданного N и не содержит старых
+  - схема ответа модели требует ровно N тем и не содержит второго источника
+    правды о размере;
+  - промпт планировщика просит тему на каждый блок и не содержит старых
     фраз про «посчитай факты» / «если фактов 40 — верни 30»;
   - retry планировщика: невалидный ответ → ещё одна попытка, и после
     исчерпания попыток — RuntimeError;
-  - развёртка тем в список вопросов длиной ровно N.
+  - деградированный формат (`{"topic": ..., "count": N}`) всё ещё разворачивается
+    в N тем.
 
 Здесь мок не подменяет `chat_json` целиком — подменяется только сырой вызов
 `_chat_once_raw`, чтобы проверить и retry из LLMClient, и схему, которая
@@ -29,9 +33,8 @@ import json
 import pytest
 
 from app.contracts import MAX_QUESTIONS, MIN_QUESTIONS
-from app.services.llm import LLMClient
+from app.services.llm import MAX_TOKENS_PLAN, LLMClient
 from app.services.test_planner import (
-    PLAN_SCHEMA,
     TestPlan,
     _plan_schema,
     plan_test,
@@ -61,8 +64,13 @@ def _make_llm(responses) -> LLMClient:
     return llm
 
 
+def _flat(*topics: str) -> str:
+    """Ответ планировщика: плоский список тем, по одной на блок."""
+    return json.dumps({"topics": list(topics)}, ensure_ascii=False)
+
+
 def _grouped(*pairs: tuple[str, int]) -> str:
-    """Ответ планировщика: темы с количеством вопросов на каждую."""
+    """Деградированный ответ: темы с количеством вопросов на каждую."""
     return json.dumps(
         {"topics": [{"topic": name, "count": count} for name, count in pairs]},
         ensure_ascii=False,
@@ -100,7 +108,7 @@ class TestPlanValidation:
         assert len(plan.topics) == 3
 
     def test_topics_count_must_match_num_questions(self):
-        """Старый формат: список строк ровно по N — иначе ValueError."""
+        """Тем должно быть ровно N — иначе ValueError (ретрай LLM)."""
         with pytest.raises(ValueError, match="topics count"):
             TestPlan.from_dict({"topics": ["одна тема"]}, 5)
 
@@ -175,18 +183,26 @@ class TestQuestionCountBounds:
 class TestPlanTest:
     @pytest.mark.asyncio
     async def test_returns_plan(self):
-        llm = _make_llm([_grouped(("тема 1", 3), ("тема 2", 2))])
+        llm = _make_llm([_flat("тема 1", "тема 2", "тема 3", "тема 4", "тема 5")])
         plan = await plan_test(llm, digest="текст материала", num_questions=5)
         assert plan.num_questions == 5
         assert plan.topics[0] == "тема 1"
         assert len(plan.topics) == 5
 
     @pytest.mark.asyncio
+    async def test_topic_order_is_preserved(self):
+        """Тема *i* — к блоку *i*: порядок ответа = порядок блоков."""
+        topics = [f"тема {i}" for i in range(6)]
+        llm = _make_llm([_flat(*topics)])
+        plan = await plan_test(llm, digest="текст материала", num_questions=6)
+        assert plan.topics == topics
+
+    @pytest.mark.asyncio
     async def test_size_comes_from_code_not_from_model(self):
         """Модель ответила 20, код посчитал 6 — план на 6 вопросов."""
         llm = _make_llm([json.dumps({
             "num_questions": 20,
-            "topics": [{"topic": "тема", "count": 20}],
+            "topics": ["т"] * 6,
         })])
         plan = await plan_test(llm, digest="текст материала", num_questions=6)
         assert plan.num_questions == 6
@@ -194,15 +210,15 @@ class TestPlanTest:
 
     @pytest.mark.asyncio
     async def test_uses_json_schema(self):
-        llm = _make_llm([_grouped(("тема", 1))])
+        llm = _make_llm([_flat("тема")])
         await plan_test(llm, digest="текст материала", num_questions=1)
         assert llm.requests[0]["fmt"] == "json_schema"
-        assert llm.requests[0]["schema"] == PLAN_SCHEMA
+        assert llm.requests[0]["schema"] == _plan_schema(1)
 
     @pytest.mark.asyncio
     async def test_schema_has_no_num_questions_field(self):
         """В схеме ответа модели нет поля размера — планировщику оно не подлежит."""
-        llm = _make_llm([_grouped(("тема", 1))])
+        llm = _make_llm([_flat("тема")])
         await plan_test(llm, digest="текст материала", num_questions=1)
         schema = llm.requests[0]["schema"]
         assert "num_questions" not in schema["properties"]
@@ -210,7 +226,7 @@ class TestPlanTest:
 
     @pytest.mark.asyncio
     async def test_digest_goes_to_llm(self):
-        llm = _make_llm([_grouped(("тема", 1))])
+        llm = _make_llm([_flat("тема")])
         await plan_test(llm, digest="текст материала", num_questions=1)
         request = llm.requests[0]
         assert "текст материала" in request["user"]
@@ -218,7 +234,7 @@ class TestPlanTest:
     @pytest.mark.asyncio
     async def test_required_number_goes_to_llm(self):
         """Планировщик знает, на сколько вопросов нужны темы."""
-        llm = _make_llm([_grouped(("тема", 7))])
+        llm = _make_llm([_flat(*[f"т{i}" for i in range(7)])])
         await plan_test(llm, digest="текст материала", num_questions=7)
         request = llm.requests[0]
         assert "7" in request["user"]
@@ -227,7 +243,7 @@ class TestPlanTest:
     @pytest.mark.asyncio
     async def test_difficulty_does_not_affect_prompt(self):
         """Сложность на размер не влияет: планировщик о ней не знает."""
-        llm = _make_llm([_grouped(("тема", 1))])
+        llm = _make_llm([_flat("тема")])
         await plan_test(llm, digest="текст материала", num_questions=1)
         system = llm.requests[0]["system"]
         assert "сложност" not in system.lower()
@@ -238,7 +254,7 @@ class TestPlanTest:
         """Пустой список тем → LLMClient повторяет с уточнением."""
         llm = _make_llm([
             json.dumps({"topics": []}),
-            _grouped(("тема 1", 3), ("тема 2", 2)),
+            _flat(*[f"т{i}" for i in range(5)]),
         ])
         plan = await plan_test(llm, digest="текст материала", num_questions=5)
         assert plan.num_questions == 5
@@ -256,43 +272,59 @@ class TestPlanTest:
     @pytest.mark.asyncio
     async def test_planner_does_not_write_questions(self):
         """Планировщик не генерирует вопросы — только называет темы."""
-        llm = _make_llm([_grouped(("тема 1", 1), ("тема 2", 1))])
+        llm = _make_llm([_flat("тема 1", "тема 2")])
         await plan_test(llm, digest="текст материала", num_questions=2)
         assert "НЕ писать вопросы" in llm.requests[0]["system"]
 
+    @pytest.mark.asyncio
+    async def test_small_token_budget(self):
+        """Ответ планировщика маленький — свой бюджет токенов."""
+        llm = _make_llm([_flat("тема")])
+        await plan_test(llm, digest="текст материала", num_questions=1)
+        assert llm.requests[0]["max_tokens"] == MAX_TOKENS_PLAN
+
 
 # ============================================================================
-#  Схема ответа: только темы
+#  Схема ответа: ровно N тем
 # ============================================================================
 
 class TestPlanSchema:
     """Схема планировщика — только `topics`, никакого `num_questions`."""
 
     def test_schema_has_no_num_questions_property(self):
-        schema = _plan_schema()
+        schema = _plan_schema(5)
         assert "num_questions" not in schema["properties"]
 
     def test_schema_requires_only_topics(self):
-        schema = _plan_schema()
+        schema = _plan_schema(5)
         assert schema["required"] == ["topics"]
         assert schema["additionalProperties"] is False
 
-    def test_topics_bounds_match_contract(self):
-        schema = _plan_schema()
-        assert schema["properties"]["topics"]["minItems"] == 1
-        assert schema["properties"]["topics"]["maxItems"] == MAX_QUESTIONS
+    @pytest.mark.parametrize("n", [1, 5, 12, MAX_QUESTIONS])
+    def test_topics_count_is_exactly_n(self, n):
+        """minItems = maxItems = N: constrained decoding не даст вернуть
+        другое число тем."""
+        topics = _plan_schema(n)["properties"]["topics"]
+        assert topics["minItems"] == n
+        assert topics["maxItems"] == n
 
-    def test_schema_equals_module_constant(self):
-        assert PLAN_SCHEMA == _plan_schema()
+    def test_topics_items_are_plain_strings(self):
+        """Тема — строка, а не объект `{topic, count}`."""
+        items = _plan_schema(5)["properties"]["topics"]["items"]
+        assert items == {"type": "string"}
+
+    def test_schema_is_clamped_to_contract_bounds(self):
+        assert _plan_schema(0)["properties"]["topics"]["minItems"] == MIN_QUESTIONS
+        assert _plan_schema(99)["properties"]["topics"]["maxItems"] == MAX_QUESTIONS
 
     @pytest.mark.asyncio
-    async def test_schema_sent_to_provider_has_no_size_field(self):
-        """Провайдер получает схему без поля размера — потолка от backend нет."""
-        llm = _make_llm([_grouped(("тема", 1))])
-        await plan_test(llm, digest="текст материала", num_questions=1)
-        schema = llm.requests[0]["schema"]
-        assert "num_questions" not in schema["properties"]
-        assert schema["properties"]["topics"]["maxItems"] == MAX_QUESTIONS
+    async def test_schema_sent_to_provider_has_exact_count(self):
+        """Провайдер получает схему с точным числом тем."""
+        llm = _make_llm([_flat(*[f"т{i}" for i in range(12)])])
+        await plan_test(llm, digest="текст материала", num_questions=12)
+        topics = llm.requests[0]["schema"]["properties"]["topics"]
+        assert topics["minItems"] == 12
+        assert topics["maxItems"] == 12
 
 
 # ============================================================================
@@ -300,21 +332,20 @@ class TestPlanSchema:
 # ============================================================================
 
 class TestPlannerPrompt:
-    """Промпт просит ТЕМЫ для заданного N, а не «посчитай факты»."""
+    """Промпт просит ТЕМУ на каждый блок, а не «посчитай факты»."""
 
     @pytest.mark.asyncio
     async def test_prompt_contains_required_number(self):
-        llm = _make_llm([_grouped(("тема", 12))])
+        llm = _make_llm([_flat(*[f"т{i}" for i in range(12)])])
         await plan_test(llm, digest="текст материала", num_questions=12)
         system = llm.requests[0]["system"]
         assert "12" in system
-        assert "из 12 вопросов" in system
 
     @pytest.mark.asyncio
     async def test_prompt_has_no_old_facts_phrases(self):
         """Старых фраз про «посчитай факты» и «фактов 40 — верни 30» в
-        промпте больше нет: размер считает код."""
-        llm = _make_llm([_grouped(("тема", 1))])
+        промпте больше нет: размер задаёт пользователь."""
+        llm = _make_llm([_flat("тема")])
         await plan_test(llm, digest="текст материала", num_questions=1)
         system = llm.requests[0]["system"]
         assert "Если фактов 40 — верни 30" not in system
@@ -323,38 +354,46 @@ class TestPlannerPrompt:
 
     @pytest.mark.asyncio
     async def test_prompt_does_not_ask_to_count_facts(self):
-        llm = _make_llm([_grouped(("тема", 1))])
+        llm = _make_llm([_flat("тема")])
         await plan_test(llm, digest="текст материала", num_questions=1)
         system = llm.requests[0]["system"]
         assert "факт" not in system.lower()
 
     @pytest.mark.asyncio
-    async def test_prompt_describes_grouped_topics(self):
-        """Промпт объясняет формат: темы с количеством вопросов."""
-        llm = _make_llm([_grouped(("тема", 1))])
-        await plan_test(llm, digest="текст материала", num_questions=1)
+    async def test_prompt_asks_one_topic_per_block(self):
+        """Главное нового: тема на каждый блок, порядок совпадает."""
+        llm = _make_llm([_flat("тема 1", "тема 2")])
+        await plan_test(llm, digest="текст материала", num_questions=2)
         system = llm.requests[0]["system"]
-        assert "count" in system
-        assert "3-4 вопроса" in system
-        assert "объедини" in system
-        assert '"topics": [{"topic"' in system
+        assert "блок" in system.lower()
+        assert "ровно 2" in system
+        assert '"topics": [' in system
+
+    @pytest.mark.asyncio
+    async def test_prompt_has_no_grouped_format(self):
+        """Сгруппированный формат больше не просим: одна тема — один блок."""
+        llm = _make_llm([_flat("тема 1", "тема 2")])
+        await plan_test(llm, digest="текст материала", num_questions=2)
+        system = llm.requests[0]["system"]
+        assert "count" not in system
+        assert "3-4 вопроса" not in system
 
     @pytest.mark.asyncio
     async def test_prompt_says_planner_does_not_choose_size(self):
         """Планировщик прямо говорит: размер задан, выбираем только темы."""
-        llm = _make_llm([_grouped(("тема", 1))])
+        llm = _make_llm([_flat("тема")])
         await plan_test(llm, digest="текст материала", num_questions=1)
         system = llm.requests[0]["system"]
         assert "НЕ писать вопросы" in system
-        assert "из 1 вопросов" in system
 
 
 # ============================================================================
-#  Новый формат topics: тема + количество вопросов на неё
+#  Деградированный формат: тема + количество вопросов на неё
 # ============================================================================
 
-class TestGroupedTopics:
-    """Темы идут ГРУППАМИ: `{"topic": "...", "count": N}`.
+class TestGroupedFallback:
+    """Если провайдер не поддержал json_schema и ответил старым форматом,
+    план всё равно собирается: темы разворачиваются в N штук.
 
     Арифметику (сколько вопросов досталось каждой теме) считает код, а не LLM:
     список `topics` разворачивается в список длиной ровно `num_questions`, где
@@ -464,26 +503,10 @@ class TestGroupedTopics:
                 "topics": [{"topic": "", "count": 3}],
             }, 3)
 
-    def test_old_format_still_works(self):
-        """Старый формат (список строк) работает как раньше — ровно N строк."""
-        plan = TestPlan.from_dict({"topics": ["а", "б", "в"]}, 3)
-        assert plan.topics == ["а", "б", "в"]
-
     def test_old_format_with_wrong_length_raises(self):
-        """Старый формат с неверной длиной — по-прежнему ValueError."""
+        """Формат с неверной длиной — по-прежнему ValueError."""
         with pytest.raises(ValueError, match="topics count"):
             TestPlan.from_dict({"topics": ["а", "б"]}, 5)
-
-    def test_schema_uses_grouped_topics(self):
-        """Схема планировщика — новый формат: topics = массив объектов."""
-        schema = _plan_schema()
-        items = schema["properties"]["topics"]["items"]
-        assert items["type"] == "object"
-        assert items["required"] == ["topic", "count"]
-        assert items["additionalProperties"] is False
-        assert items["properties"]["topic"]["type"] == "string"
-        assert items["properties"]["count"]["minimum"] == 1
-        assert items["properties"]["count"]["maximum"] == MAX_QUESTIONS
 
     @pytest.mark.asyncio
     async def test_plan_test_accepts_grouped_topics(self):

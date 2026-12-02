@@ -1,11 +1,13 @@
 from dataclasses import dataclass
+import random
 
 import numpy as np
 from loguru import logger
 
 from app.services import chunk_filter
+from app.services.chunk_selection import select_chunk_indices
 from app.services.chunker import PAGE_BREAK, detect_heading, split_text_with_spans
-from app.services.embeddings import EmbeddingsClient
+from app.services.embeddings import EmbeddingsClient, estimate_tokens
 from app.services.llm import LLMClient
 from app.services.reranker import Reranker
 from app.services.test_size import MaterialVolume
@@ -16,6 +18,23 @@ from app.services.vector_store import (
     create_vector_store,
     normalize_chunk_id,
 )
+
+# Потолок индексации: сколько токенов одного материала попадает в индекс.
+#
+# Зачем: провайдер эмбеддингов принимает не больше 300 000 токенов на запрос,
+# и материал уходит ему ОДНИМ запросом. Книга на 444 страницы даёт 1713
+# чанков = 574 191 токен -> 400 BadRequest, материал не индексировался вовсе.
+#
+# Потолок ниже лимита провайдера на 17 %: токены считаются по символам
+# (2.28 символа на токен), и на плотном тексте оценка может врать вверх.
+# 250 000 токенов — это 747 чанков книги, то есть страницы 1-188 из 444.
+#
+# Что происходит с хвостом: он НЕ индексируется. Материал помечается
+# готовым, но вопросы могут прийти только из начала документа. Это
+# осознанный размен: дешёвый и предсказуемый ingest на книгах в 444 страницы
+# вместо отказа. Покрытие по исходнику видно только по логу индексации —
+# отдельного флага в схеме БД нет.
+MAX_INDEX_TOKENS = 250_000
 
 
 @dataclass
@@ -133,6 +152,23 @@ class RAGService:
         lines = [ln for ln in prefix.split("\n") if ln.strip()]
         return detect_heading(lines[-window:])
 
+    @staticmethod
+    def _truncate_to_budget(
+        kept: list[tuple[str, int | None, str | None]],
+    ) -> list[tuple[str, int | None, str | None]]:
+        """Обрезать материал по бюджету токенов — остаётся начало документа.
+
+        Первый чанк остаётся всегда: иначе материал не индексируется вовсе, и
+        вопросы по нему создать нельзя.
+        """
+        tokens = 0
+        for i, (text, _page, _heading) in enumerate(kept):
+            chunk_tokens = estimate_tokens(text)
+            if i > 0 and tokens + chunk_tokens > MAX_INDEX_TOKENS:
+                return kept[:i]
+            tokens += chunk_tokens
+        return kept
+
     async def index_material(self, material_id: str | int, text: str) -> int:
         """Нарезать, почистить, эмбеддингировать и сохранить материал.
 
@@ -146,7 +182,10 @@ class RAGService:
              (следствие `overlap`) выбрасываются;
           4. эмбеддинги считаются **только по оставшимся** чанкам — не
              тратим запросы на мусор;
-          5. `chunk_id` детерминированный (`<material_id>:<ordinal>`), поэтому
+          5. материал больше `MAX_INDEX_TOKENS` токенов обрезается по
+             началу документа — иначе провайдер эмбеддингов отвергает
+             запрос (лимит 300 000 токенов на запрос);
+          6. `chunk_id` детерминированный (`<material_id>:<ordinal>`), поэтому
              повторный ingest перезапишет те же строки, а не заведёт дубли.
         """
         mid = str(material_id)
@@ -176,6 +215,16 @@ class RAGService:
         if not kept:
             logger.warning(f"All chunks for material {mid} turned out to be noise")
             return 0
+
+        truncated = self._truncate_to_budget(kept)
+        if len(truncated) < len(kept):
+            indexed_tokens = sum(estimate_tokens(t) for t, _p, _h in truncated)
+            logger.warning(
+                f"Material {mid}: indexed only first {len(truncated)} of "
+                f"{len(kept)} chunks (~{indexed_tokens} of {MAX_INDEX_TOKENS} tokens) "
+                f"— document is too large, the rest is not indexed"
+            )
+            kept = truncated
 
         vectors = await self.embeddings.embed_batch([t for t, _p, _h in kept])
         for ordinal, ((chunk_text, page, heading), vec) in enumerate(zip(kept, vectors)):
@@ -267,9 +316,10 @@ class RAGService:
         """Все чанки всех материалов в порядке документа, с теми же сквозными
         метками `C1…`, что и в `context_for_materials`.
 
-        Нужно для гибрида «маленький документ → целиком, большой → map-reduce»:
-        сначала смотрим, сколько чанков (см. `count_material_chunks`), и если
-        материал небольшой, отдаём его в контекст целиком, а не размазываем.
+        Основной путь генерации это не использует: там материал режется
+        `select_chunks_for_materials` (ровно N чанков окнами по документу).
+        Метод остался как «весь материал одним списком» — сейчас им пользуются
+        только тесты.
         """
         ids = [str(m) for m in material_ids]
         if not ids:
@@ -293,6 +343,62 @@ class RAGService:
                 ))
             out.append((mid, chunks))
         return out
+
+    async def select_chunks_for_materials(
+        self,
+        material_ids: list[str | int],
+        num_questions: int,
+        rng: random.Random,
+    ) -> list[tuple[str, list[ChunkRef]]]:
+        """Отобрать N чанков из всех материалов — окнами со случайными разрывами.
+
+        Бюджет теста — N чанков (по одному на вопрос), а не «все подряд»:
+        материал на 800 чанков при 10 вопросах раньше уходил в модель целиком
+        и стоил как map-reduce. Здесь в модель попадают ровно N чанков,
+        разложенных окнами по всему документу (`chunk_selection`).
+
+        Материалы склеиваются в один список в порядке «сначала первый, потом
+        второй», окна режут этот список — поэтому крупный материал не
+        вытесняет мелкий: если документов несколько, каждый попадает в своё
+        окно по общей пропорции.
+
+        Метки `C1…` нумеруются **по отобранным** чанкам и сквозные на весь
+        контекст: в промпте видны только они, поэтому `enum` в JSON Schema
+        перечисляет ровно те метки, которые модель может назвать.
+        """
+        ids = [str(m) for m in material_ids]
+        if not ids or num_questions <= 0:
+            return []
+
+        flat: list[tuple[str, Hit]] = []
+        for mid in ids:
+            for h in await self._store.get_chunks(mid):
+                flat.append((mid, h))
+        if not flat:
+            return []
+
+        idxs = select_chunk_indices(len(flat), num_questions, rng)
+        if not idxs:
+            return []
+
+        groups: dict[str, list[ChunkRef]] = {}
+        order: list[str] = []
+        counter = 0
+        for i in idxs:
+            mid, h = flat[i]
+            if mid not in groups:
+                groups[mid] = []
+                order.append(mid)
+            counter += 1
+            groups[mid].append(ChunkRef(
+                ref=f"C{counter}",
+                chunk_id=normalize_chunk_id(h.chunk_id),
+                text=h.text,
+                page_number=h.page_number,
+                heading=h.heading,
+                ordinal=h.ordinal,
+            ))
+        return [(mid, groups[mid]) for mid in order]
 
     async def count_material_chunks(self, material_ids: list[str | int]) -> int:
         """Суммарное число чанков по материалам."""

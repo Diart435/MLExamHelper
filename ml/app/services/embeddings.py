@@ -1,7 +1,23 @@
+import math
+
 from openai import AsyncOpenAI
 from loguru import logger
 
 from app.core.config import get_settings
+
+# Сколько символов приходится на один токен. Замерено на реальном материале:
+# книга на 444 страницы — 1.37 M символов = 574 191 токен, то есть ~2.28
+# символа на токен (русский текст).
+CHARS_PER_TOKEN = 2.28
+
+
+def estimate_tokens(text: str) -> int:
+    """Оценка числа токенов в тексте — по числу символов.
+
+    epsilon в потолке: 228 / 2.28 в float даёт 100.00000000000001, и
+    округление вверх давало бы 101 токен вместо 100.
+    """
+    return math.ceil(len(text) / CHARS_PER_TOKEN - 1e-9)
 
 
 class EmbeddingsClient:
@@ -17,8 +33,22 @@ class EmbeddingsClient:
         return resp.data[0].embedding
 
     async def embed_batch(self, texts: list[str]) -> list[list[float]]:
+        """Эмбеддинги пачкой — одним запросом.
+
+        Провайдер принимает не больше 300 000 токенов на запрос, поэтому
+        размер материала ограничен заранее (см. `rag.MAX_INDEX_TOKENS`):
+        сюда приходит материал, который в один запрос помещается.
+        """
         if not texts:
             return []
         resp = await self._client.embeddings.create(model=self._model, input=texts)
+        # Провайдер не обязан возвращать векторы в порядке запроса —
+        # `index` в ответе единственный надёжный признак позиции.
+        ordered = sorted(resp.data, key=lambda d: getattr(d, "index", 0))
+        if len(ordered) != len(texts):
+            raise RuntimeError(
+                f"Embeddings provider returned {len(ordered)} vectors "
+                f"for {len(texts)} texts"
+            )
         logger.info(f"Embedded {len(texts)} texts via {self._model}")
-        return [d.embedding for d in resp.data]
+        return [d.embedding for d in ordered]
