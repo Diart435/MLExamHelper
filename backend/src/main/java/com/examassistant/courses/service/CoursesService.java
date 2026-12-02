@@ -18,6 +18,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.OffsetDateTime;
+import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 
@@ -117,5 +118,10 @@ public class CoursesService implements CourseService {
     @Override
     public CourseDTO getDTOById(UUID id, UUID userId) {
         return courseMapper.toDTO(getById(id, userId));
+    }
+
+    @Override
+    public List<UUID> findAllCourseIds(UUID userId) {
+        return courseRepository.findAllCourseIds(userId);
     }
 }

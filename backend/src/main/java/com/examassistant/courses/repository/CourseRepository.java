@@ -8,6 +8,7 @@ import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 import org.springframework.stereotype.Repository;
 
+import java.util.List;
 import java.util.UUID;
 
 @Repository
@@ -24,4 +25,7 @@ public interface CourseRepository extends JpaRepository<Course, UUID> {
             @Param("title") String title,
             Pageable pageable
     );
+
+    @Query("SELECT c.courseId FROM Course c WHERE c.ownerId = :userId")
+    List<UUID> findAllCourseIds(@Param("userId") UUID userId);
 }

@@ -34,7 +34,7 @@ import java.util.stream.Collectors;
 
 @Service
 @RequiredArgsConstructor
-public class AttemptsService {
+public class AttemptsService{
     private final TestService testService;
     private final QuestionRepository questionRepository;
     private final StudentAttemptRepository attemptRepository;
