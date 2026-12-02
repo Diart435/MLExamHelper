@@ -1,4 +1,4 @@
-name: Check
+name: Ci-cd
 on:
   push:
     branches: master
