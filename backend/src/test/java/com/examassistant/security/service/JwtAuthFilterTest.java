@@ -38,7 +38,7 @@ class JwtAuthFilterTest {
     @BeforeEach
     void setUp() {
         jwtService = new JwtService(TestFixtures.JWT_SECRET, 60);
-        blacklistService = new TokenBlacklistService(new StringRedisTemplate());
+        blacklistService = mock(TokenBlacklistService.class);
         filter = new JwtAuthFilter(jwtService, blacklistService);
     }
 
