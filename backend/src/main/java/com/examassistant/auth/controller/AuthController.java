@@ -9,6 +9,7 @@ import com.examassistant.auth.service.VkAuthService;
 import com.examassistant.common.DTO.ApiError;
 import com.examassistant.common.exception.InvalidTokenException;
 import com.examassistant.security.service.JwtService;
+import com.examassistant.security.service.TokenBlacklistService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.media.Content;
 import io.swagger.v3.oas.annotations.media.Schema;
@@ -40,6 +41,7 @@ public class AuthController {
     private final VkAuthService vkAuthService;
     private final JwtService jwtService;
     private final UserService userService;
+    private final TokenBlacklistService blacklistService;
 
     @Operation(
             summary = "Register an user",
@@ -59,14 +61,8 @@ public class AuthController {
         AuthResponse auth = authService.register(register);
         String token = refreshTokenService.getToken(UUID.fromString(auth.getUserId()));
 
-        ResponseCookie refreshCookie = ResponseCookie.from("refresh_token", token)
-                .httpOnly(true)
-                .secure(true)
-                .path("/api/auth")
-                .maxAge(Duration.ofDays(7))
-                .sameSite("Strict")
-                .build();
-        response.addHeader(HttpHeaders.SET_COOKIE, refreshCookie.toString());
+        ResponseCookie cookie = buildRefreshCookie(token, Duration.ofDays(7));
+        response.addHeader(HttpHeaders.SET_COOKIE, cookie.toString());
 
         return ResponseEntity.status(HttpStatus.CREATED).body(auth);
     }
@@ -89,14 +85,8 @@ public class AuthController {
         AuthResponse auth = authService.login(login);
         String token = refreshTokenService.getToken(UUID.fromString(auth.getUserId()));
 
-        ResponseCookie refreshCookie = ResponseCookie.from("refresh_token", token)
-                .httpOnly(true)
-                .secure(true)
-                .path("/api/auth")
-                .maxAge(Duration.ofDays(7))
-                .sameSite("Strict")
-                .build();
-        response.addHeader(HttpHeaders.SET_COOKIE, refreshCookie.toString());
+        ResponseCookie cookie = buildRefreshCookie(token, Duration.ofDays(7));
+        response.addHeader(HttpHeaders.SET_COOKIE, cookie.toString());
 
         return ResponseEntity.ok(auth);
 
@@ -124,14 +114,8 @@ public class AuthController {
         IssuedTokens tokens = authService.refresh(refreshToken);
 
 
-        ResponseCookie newCookie = ResponseCookie.from("refresh_token", tokens.getRefreshToken())
-                .httpOnly(true)
-                .secure(true)
-                .path("/api/auth")
-                .maxAge(Duration.ofDays(ttlDays))
-                .sameSite("Strict")
-                .build();
-        response.addHeader(HttpHeaders.SET_COOKIE, newCookie.toString());
+        ResponseCookie cookie = buildRefreshCookie(refreshToken, Duration.ofDays(7));
+        response.addHeader(HttpHeaders.SET_COOKIE, cookie.toString());
 
         return ResponseEntity.ok(new AuthResult(tokens.getAccessToken()));
     }
@@ -148,11 +132,28 @@ public class AuthController {
                     content = @Content(schema = @Schema(implementation = ApiError.class)))
     })
     @PostMapping("/logout")
-    public ResponseEntity<Void> logout(@CookieValue(name = "refresh_token", required = false) String refreshToken) {
+    public ResponseEntity<Void> logout(
+            @CookieValue(name = "refresh_token", required = false) String refreshToken,
+            @RequestHeader(value = "Authorization", required = false) String authHeader,
+            HttpServletResponse response) {
+
         if (refreshToken == null) {
             throw new InvalidTokenException("Refresh token is null");
         }
         authService.logout(refreshToken);
+
+        if (authHeader != null && authHeader.startsWith("Bearer ")) {
+            String accessToken = authHeader.substring(7);
+            long remainingMillis = jwtService.getRemainingTime(accessToken);
+
+            if (remainingMillis > 0) {
+                blacklistService.addToBlacklist(accessToken, remainingMillis);
+            }
+        }
+
+        ResponseCookie cookie = buildRefreshCookie(refreshToken, Duration.ofDays(7));
+
+        response.addHeader(HttpHeaders.SET_COOKIE, cookie.toString());
         return ResponseEntity.noContent().build();
     }
 
@@ -179,12 +180,7 @@ public class AuthController {
         String accessToken  = jwtService.generate(user.getUserId(), user.getEmail());
         String refreshToken = refreshTokenService.create(user.getUserId());
 
-        ResponseCookie cookie = ResponseCookie.from("refresh_token", refreshToken)
-                .httpOnly(true).secure(true)
-                .path("/api/auth")
-                .maxAge(Duration.ofDays(30))
-                .sameSite("Lax")
-                .build();
+        ResponseCookie cookie = buildRefreshCookie(refreshToken, Duration.ofDays(7));
         response.addHeader(HttpHeaders.SET_COOKIE, cookie.toString());
 
         Map<String, Object> body = new LinkedHashMap<>();
@@ -193,5 +189,14 @@ public class AuthController {
         body.put("firstName",   user.getFirstName());
         body.put("lastName",    user.getLastName());
         return ResponseEntity.ok(body);
+    }
+    private ResponseCookie buildRefreshCookie(String token, Duration maxAge) {
+        return ResponseCookie.from("refresh_token", token)
+                .httpOnly(true)
+                .secure(true)
+                .path("/api/auth")
+                .maxAge(maxAge)
+                .sameSite("Strict")
+                .build();
     }
 }

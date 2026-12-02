@@ -8,6 +8,7 @@ import jakarta.servlet.FilterChain;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
@@ -32,11 +33,13 @@ class JwtAuthFilterTest {
 
     private JwtService jwtService;
     private JwtAuthFilter filter;
+    private TokenBlacklistService blacklistService;
 
     @BeforeEach
     void setUp() {
         jwtService = new JwtService(TestFixtures.JWT_SECRET, 60);
-        filter = new JwtAuthFilter(jwtService);
+        blacklistService = new TokenBlacklistService(new StringRedisTemplate());
+        filter = new JwtAuthFilter(jwtService, blacklistService);
     }
 
     @AfterEach
