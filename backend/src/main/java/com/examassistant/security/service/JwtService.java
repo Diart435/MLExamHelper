@@ -1,6 +1,7 @@
 package com.examassistant.security.service;
 
 import io.jsonwebtoken.Claims;
+import io.jsonwebtoken.JwtException;
 import io.jsonwebtoken.Jwts;
 import io.jsonwebtoken.security.Keys;
 import org.springframework.beans.factory.annotation.Value;
@@ -41,5 +42,21 @@ public class JwtService {
                 .build()
                 .parseSignedClaims(token)
                 .getPayload();
+    }
+    public long getRemainingTime(String token) {
+        if (token == null || token.isBlank()) {
+            return 0;
+        }
+        try {
+            Claims claims = parse(token);
+            Date expiration = claims.getExpiration();
+            if (expiration == null) {
+                return 0;
+            }
+            long remaining = expiration.getTime() - System.currentTimeMillis();
+            return Math.max(remaining, 0); // Возвращаем 0, если токен уже истек
+        } catch (JwtException | IllegalArgumentException e) {
+            return 0;
+        }
     }
 }

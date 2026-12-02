@@ -2,6 +2,8 @@ package com.examassistant.security.config;
 
 import com.examassistant.security.service.JwtAuthFilter;
 import com.examassistant.security.service.JwtService;
+import com.examassistant.security.service.RateLimitFilter;
+import com.examassistant.security.service.TokenBlacklistService;
 import jakarta.servlet.http.HttpServletResponse;
 import lombok.RequiredArgsConstructor;
 import org.springframework.context.annotation.Bean;
@@ -24,8 +26,9 @@ public class SecurityConfig {
     private final CorsConfigurationSource corsConfigurationSource;
 
     @Bean
-    public SecurityFilterChain filterChain(HttpSecurity http, JwtService jwtService) throws Exception {
-        JwtAuthFilter jwtAuthFilter = new JwtAuthFilter(jwtService);
+    public SecurityFilterChain filterChain(HttpSecurity http, JwtService jwtService, TokenBlacklistService blacklistService) throws Exception {
+        JwtAuthFilter jwtAuthFilter = new JwtAuthFilter(jwtService, blacklistService);
+        RateLimitFilter rateLimitFilter = new RateLimitFilter();
         http.csrf(AbstractHttpConfigurer::disable)
                 .sessionManagement(sm -> sm.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .cors(cors -> cors.configurationSource(corsConfigurationSource))
@@ -66,6 +69,7 @@ public class SecurityConfig {
                         """.formatted(request.getRequestURI()));
                         })
                 )
+                .addFilterBefore(rateLimitFilter, JwtAuthFilter.class)
                 .addFilterBefore(jwtAuthFilter, UsernamePasswordAuthenticationFilter.class);
 
         return http.build();
