@@ -7,20 +7,35 @@ import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
-import lombok.RequiredArgsConstructor;
-import lombok.extern.slf4j.Slf4j;
-import org.springframework.core.annotation.Order;
-import org.springframework.stereotype.Component;
+import org.springframework.http.HttpStatus;
 import org.springframework.web.filter.OncePerRequestFilter;
 
 import java.io.IOException;
 import java.time.Duration;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.LinkedHashMap;
+import java.util.Map;
 
-@RequiredArgsConstructor
-@Slf4j
 public class RateLimitFilter extends OncePerRequestFilter {
-    private final ConcurrentHashMap<String, Bucket> cache = new ConcurrentHashMap<>();
+    private static final int MAX_TRACKED_CLIENTS = 10_000;
+
+    private final Bandwidth bandwidth;
+    private final Map<String, Bucket> cache = new LinkedHashMap<>(16, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, Bucket> eldest) {
+            return size() > MAX_TRACKED_CLIENTS;
+        }
+    };
+
+    public RateLimitFilter() {
+        this(Bandwidth.builder()
+                .capacity(15)
+                .refillGreedy(15, Duration.ofMinutes(1))
+                .build());
+    }
+
+    RateLimitFilter(Bandwidth bandwidth) {
+        this.bandwidth = bandwidth;
+    }
 
     @Override
     protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain filterChain) throws ServletException, IOException {
@@ -32,35 +47,65 @@ public class RateLimitFilter extends OncePerRequestFilter {
 
         String clientKey = getClientIp(request);
 
-        Bucket bucket = cache.computeIfAbsent(clientKey, k -> createNewBucket(clientKey));
+        Bucket bucket = bucketFor(clientKey);
 
         ConsumptionProbe probe = bucket.tryConsumeAndReturnRemaining(1);
 
         if (probe.isConsumed()) {
-            response.addHeader("X-Rate-Limit-Remaining", String.valueOf(probe.getRemainingTokens()));
+            response.setHeader("X-RateLimit-Remaining", String.valueOf(probe.getRemainingTokens()));
             filterChain.doFilter(request, response);
         } else {
-            long waitForRefill = probe.getNanosToWaitForRefill() / 1_000_000_000;
-            response.setStatus(429);
-            response.addHeader("X-Rate-Limit-Retry-After-Seconds", String.valueOf(waitForRefill));
+            long waitForRefill = (probe.getNanosToWaitForRefill() + 999_999_999L) / 1_000_000_000L;
+            response.setStatus(HttpStatus.TOO_MANY_REQUESTS.value());
+            response.setHeader("Retry-After", String.valueOf(waitForRefill));
             response.setContentType("application/json");
             response.getWriter().write("{\"error\": \"Too many requests. Please try again later.\"}");
         }
     }
 
-    private Bucket createNewBucket(String key) {
-        Bandwidth limit = Bandwidth.builder()
-                .capacity(15)
-                .refillGreedy(15, Duration.ofMinutes(1))
-                .build();
-        return Bucket.builder().addLimit(limit).build();
+    private Bucket bucketFor(String clientKey) {
+        synchronized (cache) {
+            Bucket bucket = cache.get(clientKey);
+            if (bucket == null) {
+                bucket = createNewBucket();
+                cache.put(clientKey, bucket);
+            }
+            return bucket;
+        }
+    }
+
+    private Bucket createNewBucket() {
+        return Bucket.builder().addLimit(bandwidth).build();
     }
 
     private String getClientIp(HttpServletRequest request) {
-        String xfHeader = request.getHeader("X-Forwarded-For");
-        if (xfHeader == null) {
-            return request.getRemoteAddr();
+        // nginx (frontend/nginx.conf) перезаписывает X-Real-IP и дописывает
+        // реальный адрес последним хопом X-Forwarded-For. Доверять первому
+        // хопу нельзя: клиент присылает его сам и так обходит лимит.
+        String realIp = trimToNull(request.getHeader("X-Real-IP"));
+        if (realIp != null) {
+            return realIp;
         }
-        return xfHeader.split(",")[0];
+
+        String forwardedFor = request.getHeader("X-Forwarded-For");
+        if (forwardedFor != null) {
+            String[] hops = forwardedFor.split(",");
+            for (int i = hops.length - 1; i >= 0; i--) {
+                String hop = trimToNull(hops[i]);
+                if (hop != null) {
+                    return hop;
+                }
+            }
+        }
+
+        return request.getRemoteAddr();
+    }
+
+    private static String trimToNull(String value) {
+        if (value == null) {
+            return null;
+        }
+        String trimmed = value.trim();
+        return trimmed.isEmpty() ? null : trimmed;
     }
 }
