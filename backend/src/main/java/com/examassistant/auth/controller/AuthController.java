@@ -113,8 +113,7 @@ public class AuthController {
         }
         IssuedTokens tokens = authService.refresh(refreshToken);
 
-
-        ResponseCookie cookie = buildRefreshCookie(refreshToken, Duration.ofDays(7));
+        ResponseCookie cookie = buildRefreshCookie(tokens.getRefreshToken(), Duration.ofDays(ttlDays));
         response.addHeader(HttpHeaders.SET_COOKIE, cookie.toString());
 
         return ResponseEntity.ok(new AuthResult(tokens.getAccessToken()));
@@ -151,7 +150,7 @@ public class AuthController {
             }
         }
 
-        ResponseCookie cookie = buildRefreshCookie(refreshToken, Duration.ofDays(7));
+        ResponseCookie cookie = clearRefreshCookie();
 
         response.addHeader(HttpHeaders.SET_COOKIE, cookie.toString());
         return ResponseEntity.noContent().build();
@@ -198,5 +197,9 @@ public class AuthController {
                 .maxAge(maxAge)
                 .sameSite("Strict")
                 .build();
+    }
+
+    private ResponseCookie clearRefreshCookie() {
+        return buildRefreshCookie("", Duration.ZERO);
     }
 }

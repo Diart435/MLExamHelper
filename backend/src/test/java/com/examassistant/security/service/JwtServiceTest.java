@@ -70,4 +70,32 @@ class JwtServiceTest {
         assertThatThrownBy(() -> new JwtService("short-secret", 60))
                 .isInstanceOf(WeakKeyException.class);
     }
+
+    @Test
+    void getRemainingTime_validToken_returnsPositiveRemaining() {
+        String token = jwtService.generate(TestFixtures.USER_ID, TestFixtures.EMAIL);
+
+        long remaining = jwtService.getRemainingTime(token);
+
+        assertThat(remaining).isPositive().isLessThanOrEqualTo(60 * 60 * 1000L);
+    }
+
+    @Test
+    void getRemainingTime_expiredToken_returnsZero() {
+        JwtService expiredService = new JwtService(TestFixtures.JWT_SECRET, -1);
+        String token = expiredService.generate(TestFixtures.USER_ID, TestFixtures.EMAIL);
+
+        assertThat(jwtService.getRemainingTime(token)).isZero();
+    }
+
+    @Test
+    void getRemainingTime_malformedToken_returnsZero() {
+        assertThat(jwtService.getRemainingTime("not-a-jwt-token")).isZero();
+    }
+
+    @Test
+    void getRemainingTime_nullOrBlankToken_returnsZero() {
+        assertThat(jwtService.getRemainingTime(null)).isZero();
+        assertThat(jwtService.getRemainingTime("   ")).isZero();
+    }
 }

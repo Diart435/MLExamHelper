@@ -5,7 +5,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.modulith.core.ApplicationModules;
 import org.springframework.modulith.docs.Documenter;
 
-public class ArchUnit {
+public class ArchitectureTest {
     static final ApplicationModules MODULES =
             ApplicationModules.of(ExamAssistantApplication.class);
 
