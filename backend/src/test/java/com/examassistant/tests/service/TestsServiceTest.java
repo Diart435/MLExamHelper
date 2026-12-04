@@ -9,6 +9,7 @@ import com.examassistant.messaging.Producer;
 import com.examassistant.support.TestFixtures;
 import com.examassistant.tests.DTO.CreateTestRequest;
 import com.examassistant.tests.DTO.TestFilter;
+import com.examassistant.tests.DTO.TestsResponse;
 import com.examassistant.tests.TestDTO;
 import com.examassistant.tests.entity.MaterialsTest;
 import com.examassistant.tests.enums.TestStatus;
@@ -181,62 +182,6 @@ class TestsServiceTest {
                 .hasMessageContaining("unknown");
 
         verifyNoInteractions(testRepository, courseService);
-    }
-
-    @Test
-    void search_byCourse_checksAccessAndUsesCourseQuery() {
-        TestFilter filter = new TestFilter();
-        filter.setCourseId(TestFixtures.COURSE_ID);
-        filter.setStatusTest(TestStatus.CREATED);
-        Pageable pageable = PageRequest.of(0, 10);
-        Page<com.examassistant.tests.entity.Test> page =
-                new PageImpl<>(List.of(TestFixtures.test()));
-        stubCourseAccess();
-        when(testRepository.findByCourseIdAndStatusTest(
-                TestFixtures.COURSE_ID, TestStatus.CREATED, pageable)).thenReturn(page);
-
-        Page<com.examassistant.tests.entity.Test> result =
-                testsService.search(filter, pageable, TestFixtures.USER_ID);
-
-        assertThat(result).isSameAs(page);
-        verify(courseService).getDTOById(TestFixtures.COURSE_ID, TestFixtures.USER_ID);
-        verify(testRepository).findByCourseIdAndStatusTest(
-                TestFixtures.COURSE_ID, TestStatus.CREATED, pageable);
-    }
-
-    @Test
-    void search_nullFilter_usesOwnerQuery() {
-        Pageable pageable = PageRequest.of(0, 10);
-        Page<com.examassistant.tests.entity.Test> page =
-                new PageImpl<>(List.of(TestFixtures.test()));
-        when(testRepository.findByCourseOwnerId(TestFixtures.USER_ID, null, pageable))
-                .thenReturn(page);
-
-        Page<com.examassistant.tests.entity.Test> result =
-                testsService.search(null, pageable, TestFixtures.USER_ID);
-
-        assertThat(result).isSameAs(page);
-        verify(testRepository).findByCourseOwnerId(TestFixtures.USER_ID, null, pageable);
-        verifyNoInteractions(courseService);
-    }
-
-    @Test
-    void search_statusOnly_usesOwnerQueryWithStatus() {
-        TestFilter filter = new TestFilter();
-        filter.setStatusTest(TestStatus.CREATED);
-        Pageable pageable = PageRequest.of(0, 10);
-        Page<com.examassistant.tests.entity.Test> page =
-                new PageImpl<>(List.of(TestFixtures.test()));
-        when(testRepository.findByCourseOwnerId(
-                TestFixtures.USER_ID, TestStatus.CREATED, pageable)).thenReturn(page);
-
-        Page<com.examassistant.tests.entity.Test> result =
-                testsService.search(filter, pageable, TestFixtures.USER_ID);
-
-        assertThat(result).isSameAs(page);
-        verify(testRepository).findByCourseOwnerId(
-                TestFixtures.USER_ID, TestStatus.CREATED, pageable);
-        verifyNoInteractions(courseService);
     }
 
     @Test

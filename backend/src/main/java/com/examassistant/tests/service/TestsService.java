@@ -5,6 +5,7 @@ import com.examassistant.courses.CourseDTO;
 import com.examassistant.courses.CourseService;
 import com.examassistant.messaging.CreateTestRedisRequest;
 import com.examassistant.messaging.Producer;
+import com.examassistant.tests.DTO.TestsResponse;
 import com.examassistant.tests.TestDTO;
 import com.examassistant.tests.TestService;
 import com.examassistant.tests.DTO.CreateTestRequest;
@@ -16,6 +17,7 @@ import com.examassistant.common.enums.TestDifficulty;
 import com.examassistant.tests.enums.TestStatus;
 import com.examassistant.tests.mapper.TestMapper;
 import com.examassistant.tests.repository.MaterialsTestRepository;
+import com.examassistant.tests.repository.StudentAttemptRepository;
 import com.examassistant.tests.repository.TestRepository;
 import lombok.RequiredArgsConstructor;
 import org.springframework.data.domain.Page;
@@ -26,8 +28,10 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.time.OffsetDateTime;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.stream.Collectors;
 
 @Service
 @RequiredArgsConstructor
@@ -38,6 +42,7 @@ public class TestsService implements TestService {
     private final TestMapper testMapper;
     private final Producer redisProducer;
     private final MaterialsTestRepository materialsTestRepository;
+    private final StudentAttemptRepository attemptRepository;
 
     private static final Set<String> ALLOWED_SORT_FIELDS = Set.of(
             "testId", "title", "statusTest", "difficulty", "courseId", "createdAt"
@@ -84,8 +89,9 @@ public class TestsService implements TestService {
         return testMapper.toDTO(getById(id, userId));
     }
 
+    @Override
     @Transactional(readOnly = true)
-    public Page<Test> search(TestFilter filter, Pageable pageable, UUID userId) {
+    public Page<TestsResponse> search(TestFilter filter, Pageable pageable, UUID userId) {
         for (Sort.Order order : pageable.getSort()) {
             if (!ALLOWED_SORT_FIELDS.contains(order.getProperty())) {
                 throw new IllegalArgumentException("Invalid sort parameter. Field '" + order.getProperty() + "' not found in entity Test");
@@ -95,12 +101,43 @@ public class TestsService implements TestService {
         UUID courseId = filter != null ? filter.getCourseId() : null;
         TestStatus statusTest = filter != null ? filter.getStatusTest() : null;
 
+        Page<Test> testsPage;
         if (courseId != null) {
-            CourseDTO course = courseService.getDTOById(courseId, userId);
-            return testRepository.findByCourseIdAndStatusTest(courseId, statusTest, pageable);
+            courseService.getDTOById(courseId, userId); // Проверка прав
+            testsPage = testRepository.findByCourseIdAndStatusTest(courseId, statusTest, pageable);
         } else {
-            return testRepository.findByCourseOwnerId(userId, statusTest, pageable);
+            testsPage = testRepository.findByCourseOwnerId(userId, statusTest, pageable);
         }
+
+        if (testsPage.isEmpty()) {
+            return Page.empty(pageable);
+        }
+
+        List<UUID> testIds = testsPage.getContent().stream()
+                .map(Test::getTestId)
+                .toList();
+
+        List<Object[]> lastAttempts = attemptRepository.findLastAttemptsForTests(userId, testIds);
+
+        Map<UUID, Object[]> attemptMap = lastAttempts.stream()
+                .collect(Collectors.toMap(
+                        row -> (UUID) row[0],
+                        row -> new Object[] { row[1], row[2] }
+                ));
+
+        return testsPage.map(test -> {
+            TestsResponse response = testMapper.toResponse(test);
+            Object[] attemptData = attemptMap.get(test.getTestId());
+
+            if (attemptData != null) {
+                response.setLastAttemptId((UUID) attemptData[0]);
+
+                Number gradeNum = (Number) attemptData[1];
+                response.setLastGrade(gradeNum != null ? gradeNum.intValue() : null);
+            }
+
+            return response;
+        });
     }
 
     @Transactional

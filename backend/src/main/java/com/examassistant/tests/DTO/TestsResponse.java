@@ -18,7 +18,7 @@ public class TestsResponse {
     private String title;
     private TestStatus statusTest;
     private TestDifficulty difficulty;
-    // Фактическое число вопросов в тесте (пишет CreateTestResultService
-    // по ответу ML). Размер теста выбирает ML-планировщик.
     private String amountQuestions;
+    private UUID lastAttemptId;
+    private int lastGrade;
 }

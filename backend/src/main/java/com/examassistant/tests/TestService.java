@@ -2,6 +2,7 @@ package com.examassistant.tests;
 
 import com.examassistant.tests.DTO.CreateTestRequest;
 import com.examassistant.tests.DTO.TestFilter;
+import com.examassistant.tests.DTO.TestsResponse;
 import com.examassistant.tests.entity.Test;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
@@ -14,6 +15,6 @@ public interface TestService {
     Test create(CreateTestRequest request, UUID userId);
     Test getById(UUID id, UUID userId);
     TestDTO getDTOById(UUID id, UUID userId);
-    Page<Test> search(TestFilter filter, Pageable pageable, UUID userId);
+    Page<TestsResponse> search(TestFilter filter, Pageable pageable, UUID userId);
     void delete(UUID id, UUID userId);
 }
