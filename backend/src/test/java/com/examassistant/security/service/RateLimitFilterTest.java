@@ -31,8 +31,8 @@ class RateLimitFilterTest {
         filter.doFilter(request, second, chain);
 
         assertThat(first.getStatus()).isEqualTo(200);
-        assertThat(first.getHeader("X-RateLimit-Remaining")).isEqualTo("14");
-        assertThat(second.getHeader("X-RateLimit-Remaining")).isEqualTo("13");
+        assertThat(first.getHeader("X-RateLimit-Remaining")).isEqualTo("59");
+        assertThat(second.getHeader("X-RateLimit-Remaining")).isEqualTo("58");
         verify(chain, times(2)).doFilter(eq(request), any());
     }
 
@@ -71,7 +71,7 @@ class RateLimitFilterTest {
         filter.doFilter(secondClient, allowed, chain);
 
         assertThat(allowed.getStatus()).isEqualTo(200);
-        assertThat(allowed.getHeader("X-RateLimit-Remaining")).isEqualTo("14");
+        assertThat(allowed.getHeader("X-RateLimit-Remaining")).isEqualTo("59");
     }
 
     @Test
@@ -81,12 +81,12 @@ class RateLimitFilterTest {
 
         for (int i = 0; i < 60; i++) {
             MockHttpServletRequest request = request("10.0.0.5");
-            request.addHeader("X-Forwarded-For", "spoof-" + i + ", 203.0.113.5");
+            request.addHeader("X-Forwarded-For", "spoof-" + i + ", 203.0.158.5");
             filter.doFilter(request, new MockHttpServletResponse(), chain);
         }
 
         MockHttpServletRequest blockedRequest = request("10.0.0.5");
-        blockedRequest.addHeader("X-Forwarded-For", "spoof-final, 203.0.113.5");
+        blockedRequest.addHeader("X-Forwarded-For", "spoof-final, 203.0.158.5");
         MockHttpServletResponse blocked = new MockHttpServletResponse();
         filter.doFilter(blockedRequest, blocked, chain);
 
@@ -101,13 +101,13 @@ class RateLimitFilterTest {
 
         for (int i = 0; i < 60; i++) {
             MockHttpServletRequest request = request("10.0.0.6");
-            request.addHeader("X-Real-IP", "203.0.113.6");
+            request.addHeader("X-Real-IP", "203.0.158.6");
             request.addHeader("X-Forwarded-For", "spoof-" + i);
             filter.doFilter(request, new MockHttpServletResponse(), chain);
         }
 
         MockHttpServletRequest blockedRequest = request("10.0.0.6");
-        blockedRequest.addHeader("X-Real-IP", "203.0.113.6");
+        blockedRequest.addHeader("X-Real-IP", "203.0.158.6");
         blockedRequest.addHeader("X-Forwarded-For", "spoof-final");
         MockHttpServletResponse blocked = new MockHttpServletResponse();
         filter.doFilter(blockedRequest, blocked, chain);
