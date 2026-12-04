@@ -63,6 +63,7 @@ export interface ReviewQuestion extends TestQuestion {
 
 export interface ReviewData {
   id: string;
+  testId: string;
   title: string;
   courseName: string;
   grade: number | null;
@@ -272,6 +273,7 @@ function toReview(attempt: BackendAttempt, test: TestData): ReviewData {
   const byQuestion = new Map(attempt.answers.map((a) => [a.questionId, a]));
   return {
     id: attempt.attemptId,
+    testId: attempt.testId,
     title: test.title,
     courseName: test.courseName,
     grade: attempt.grade,

@@ -3,6 +3,7 @@ import { useNavigate, useOutletContext, useParams } from 'react-router-dom';
 import {
   testsApi, draftStore, testStatusMessage, TYPE_LABEL, DIFFICULTY_LABEL, LETTERS,
   type TestData, type TestQuestion, type AnswerValue, type Answers,
+  savedAttemptStore,
 } from '../api/tests';
 import { useQuestionIndex } from '../utils/useQuestionIndex';
 import './TestQuestionPage.css';
@@ -125,6 +126,12 @@ const TestQuestionPage = () => {
         Object.entries(answers).map(([id, v]) => [id, typeof v === 'string' ? v.trim() : v]),
       );
       const attemptId = await testsApi.submitAttempt(test, finalAnswers);
+      savedAttemptStore.save({
+        testId: test.id,
+        attemptId,
+        grade: null, // пока не знаем, догрузим позже
+        savedAt: Date.now(),
+      });
       draftStore.clear(testId);
       // Проверка асинхронная: страница разбора сама дождётся результата
       navigate(`/attempts/${attemptId}/review`, { replace: true });

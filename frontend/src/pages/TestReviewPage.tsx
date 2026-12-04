@@ -3,6 +3,7 @@ import { useNavigate, useOutletContext, useParams } from 'react-router-dom';
 import {
   testsApi, TYPE_LABEL, DIFFICULTY_LABEL, LETTERS,
   type ReviewData, type ReviewQuestion, type ReviewStatus,
+  savedAttemptStore,
 } from '../api/tests';
 import { useQuestionIndex } from '../utils/useQuestionIndex';
 import './TestQuestionPage.css'; // общий каркас: вкладки, панели, чипы, кнопки, сетка навигации
@@ -80,6 +81,12 @@ const TestReviewPage = () => {
         const data = await testsApi.getReview(attemptId);
         if (cancelled) return;
         if (data) {
+          savedAttemptStore.save({
+            testId: data.testId,
+            attemptId: data.id,
+            grade: data.grade,
+            savedAt: Date.now(),
+          });
           setReview(data);
           setLoading(false);
         } else if (++polls >= MAX_POLLS) {

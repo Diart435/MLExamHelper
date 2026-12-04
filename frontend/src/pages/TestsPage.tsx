@@ -4,7 +4,8 @@ import './TestsPageExtra.css';
 import { useNavigate } from 'react-router-dom';
 
 import { coursesApi } from '../api/courses';
-import { testsApi, type TestListItem } from '../api/tests';
+import { testsApi, savedAttemptStore, type TestListItem } from '../api/tests';
+import apiClient from '../api/client';
 
 /* ===================== ВСПОМОГАТЕЛЬНОЕ ===================== */
 
@@ -132,11 +133,51 @@ const TestsPage = () => {
   }, []);
 
   // 2. Тесты
-  const loadTests = useCallback(
+ const loadTests = useCallback(
     async (silent = false) => {
       if (courses === null) return;
       try {
-        setTests(await testsApi.listAll(courses));
+        const allTests = await testsApi.listAll(courses);
+
+        // 1) Подмешиваем сохранённые attemptId/grade (бэкенд их не отдаёт)
+        const enriched = allTests.map((t) => {
+          if (t.lastGrade != null && t.lastAttemptId) return t; // значения бэкенда в приоритете
+          const saved = savedAttemptStore.load(t.id);
+          if (!saved) return t;
+          return {
+            ...t,
+            lastAttemptId: t.lastAttemptId ?? saved.attemptId,
+            lastGrade: t.lastGrade ?? saved.grade,
+          };
+        });
+
+        // 2) Догружаем оценку с сервера, если attemptId есть, а grade ещё нет
+        const withGrades = await Promise.all(
+          enriched.map(async (t) => {
+            if (t.lastGrade != null || !t.lastAttemptId) return t;
+            try {
+              const attempt = (
+                await apiClient.get<{ finishedAt: string | null; grade: number | null }>(
+                  `/attempts/${t.lastAttemptId}`,
+                )
+              ).data;
+              if (attempt.finishedAt != null && attempt.grade != null) {
+                savedAttemptStore.save({
+                  testId: t.id,
+                  attemptId: t.lastAttemptId,
+                  grade: attempt.grade,
+                  savedAt: Date.now(),
+                });
+                return { ...t, lastGrade: attempt.grade };
+              }
+            } catch {
+              /* попытка ещё недоступна — оставляем как есть */
+            }
+            return t;
+          }),
+        );
+
+        setTests(withGrades);
         setError('');
       } catch (err) {
         console.error('Не удалось загрузить тесты:', err);
@@ -151,12 +192,17 @@ const TestsPage = () => {
   useEffect(() => { loadTests(); }, [loadTests]);
 
   // Пока ML генерирует вопросы, обновляем список каждые 5 секунд
-  const hasCreating = tests.some((t) => t.status === 'CREATING');
+  const hasPending = tests.some((t) => {
+    if (t.status === 'CREATING') return true;
+    if (t.lastAttemptId == null || t.lastGrade != null) return false;
+    const saved = savedAttemptStore.load(t.id);
+    return saved != null && Date.now() - saved.savedAt < 10 * 60 * 1000; // не поллим вечно
+  });
   useEffect(() => {
-    if (!hasCreating) return;
+    if (!hasPending) return;
     const timer = window.setInterval(() => loadTests(true), 5000);
     return () => window.clearInterval(timer);
-  }, [hasCreating, loadTests]);
+  }, [hasPending, loadTests]);
 
   const handleDelete = async (test: TestListItem) => {
     if (!window.confirm(`Удалить тест «${test.title}»?`)) return;
@@ -230,8 +276,6 @@ const TestsPage = () => {
           + Создать тест
         </button>
       </div>
-
-      {error && <div className="page-error">{error}</div>}
 
       {/* Таблица тестов с ушком */}
       <div className="tabbed-section">
