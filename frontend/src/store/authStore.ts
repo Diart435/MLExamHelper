@@ -122,6 +122,7 @@ export const useAuthStore = create<AuthState>((set) => ({
   
   setVkAuth: (data: VkAuthData) => {
     localStorage.setItem('accessToken', data.accessToken);
+    window.dispatchEvent(new CustomEvent('auth:session-changed'));
     set({
       token: data.accessToken,
       email: data.email,

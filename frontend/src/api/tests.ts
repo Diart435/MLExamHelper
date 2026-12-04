@@ -86,6 +86,29 @@ export const DIFFICULTY_LABEL: Record<Difficulty, string> = {
 
 export const LETTERS = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'];
 
+export interface SavedAttempt {
+  testId: string;
+  attemptId: string;
+  grade: number | null;
+  savedAt: number;
+}
+
+const savedAttemptKey = (testId: string) => `exam-assistant:saved-attempt:${testId}`;
+
+export const savedAttemptStore = {
+  save(data: SavedAttempt): void {
+    try { localStorage.setItem(savedAttemptKey(data.testId), JSON.stringify(data)); } catch { /* квота */ }
+  },
+  load(testId: string): SavedAttempt | null {
+    try {
+      const raw = localStorage.getItem(savedAttemptKey(testId));
+      return raw ? (JSON.parse(raw) as SavedAttempt) : null;
+    } catch {
+      return null;
+    }
+  },
+};
+
 /* ===================== ФОРМАТ БЭКЕНДА ===================== */
 /* Один в один с Java: TestDTO, TestsResponse, QuestionResponse, AttemptResponse.
    Enum'ы в ответах приходят ИМЕНАМИ (CREATED, EASY), а в запросе difficulty — значением (easy). */
