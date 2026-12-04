@@ -112,8 +112,7 @@ public class TestsController {
     ) {
         Pageable validatedPageable = PageRequest.of(page, size, pageable.getSort());
 
-        Page<TestsResponse> tests = testsService.search(filter, validatedPageable, user.getUserId())
-                .map(testMapper::toResponse);
+        Page<TestsResponse> tests = testsService.search(filter, validatedPageable, user.getUserId());
         return ResponseEntity.ok(tests);
     }
 
