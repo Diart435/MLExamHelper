@@ -42,7 +42,7 @@ class RateLimitFilterTest {
         FilterChain chain = mock(FilterChain.class);
         MockHttpServletRequest request = request("10.0.0.2");
 
-        for (int i = 0; i < 15; i++) {
+        for (int i = 0; i < 60; i++) {
             filter.doFilter(request, new MockHttpServletResponse(), chain);
         }
 
@@ -53,7 +53,7 @@ class RateLimitFilterTest {
         assertThat(blocked.getContentType()).startsWith("application/json");
         assertThat(blocked.getContentAsString()).contains("Too many requests");
         assertThat(Integer.parseInt(blocked.getHeader("Retry-After"))).isGreaterThanOrEqualTo(1);
-        verify(chain, times(15)).doFilter(eq(request), any());
+        verify(chain, times(60)).doFilter(eq(request), any());
     }
 
     @Test
@@ -62,7 +62,7 @@ class RateLimitFilterTest {
         FilterChain chain = mock(FilterChain.class);
 
         MockHttpServletRequest firstClient = request("10.0.0.3");
-        for (int i = 0; i < 15; i++) {
+        for (int i = 0; i < 60; i++) {
             filter.doFilter(firstClient, new MockHttpServletResponse(), chain);
         }
 
@@ -79,7 +79,7 @@ class RateLimitFilterTest {
         RateLimitFilter filter = new RateLimitFilter();
         FilterChain chain = mock(FilterChain.class);
 
-        for (int i = 0; i < 15; i++) {
+        for (int i = 0; i < 60; i++) {
             MockHttpServletRequest request = request("10.0.0.5");
             request.addHeader("X-Forwarded-For", "spoof-" + i + ", 203.0.113.5");
             filter.doFilter(request, new MockHttpServletResponse(), chain);
@@ -91,7 +91,7 @@ class RateLimitFilterTest {
         filter.doFilter(blockedRequest, blocked, chain);
 
         assertThat(blocked.getStatus()).isEqualTo(429);
-        verify(chain, times(15)).doFilter(any(), any());
+        verify(chain, times(60)).doFilter(any(), any());
     }
 
     @Test
@@ -99,7 +99,7 @@ class RateLimitFilterTest {
         RateLimitFilter filter = new RateLimitFilter();
         FilterChain chain = mock(FilterChain.class);
 
-        for (int i = 0; i < 15; i++) {
+        for (int i = 0; i < 60; i++) {
             MockHttpServletRequest request = request("10.0.0.6");
             request.addHeader("X-Real-IP", "203.0.113.6");
             request.addHeader("X-Forwarded-For", "spoof-" + i);
@@ -113,7 +113,7 @@ class RateLimitFilterTest {
         filter.doFilter(blockedRequest, blocked, chain);
 
         assertThat(blocked.getStatus()).isEqualTo(429);
-        verify(chain, times(15)).doFilter(any(), any());
+        verify(chain, times(60)).doFilter(any(), any());
     }
 
     @Test
@@ -121,7 +121,7 @@ class RateLimitFilterTest {
         RateLimitFilter filter = new RateLimitFilter();
         FilterChain chain = mock(FilterChain.class);
 
-        for (int i = 0; i < 15; i++) {
+        for (int i = 0; i < 60; i++) {
             MockHttpServletRequest request = request("10.0.0.7");
             request.addHeader("X-Forwarded-For", "   ");
             filter.doFilter(request, new MockHttpServletResponse(), chain);
@@ -133,7 +133,7 @@ class RateLimitFilterTest {
         filter.doFilter(blockedRequest, blocked, chain);
 
         assertThat(blocked.getStatus()).isEqualTo(429);
-        verify(chain, times(15)).doFilter(any(), any());
+        verify(chain, times(60)).doFilter(any(), any());
     }
 
     @Test
@@ -160,7 +160,7 @@ class RateLimitFilterTest {
         RateLimitFilter filter = new RateLimitFilter();
         FilterChain chain = mock(FilterChain.class);
 
-        for (int i = 0; i < 15; i++) {
+        for (int i = 0; i < 60; i++) {
             MockHttpServletRequest request = new MockHttpServletRequest("POST", "/api/auth/login");
             request.setRemoteAddr("10.0.0.9");
             filter.doFilter(request, new MockHttpServletResponse(), chain);
@@ -172,7 +172,7 @@ class RateLimitFilterTest {
         filter.doFilter(blockedRequest, blocked, chain);
 
         assertThat(blocked.getStatus()).isEqualTo(429);
-        verify(chain, times(15)).doFilter(any(), any());
+        verify(chain, times(60)).doFilter(any(), any());
     }
 
     @Test
@@ -192,7 +192,7 @@ class RateLimitFilterTest {
         filter.doFilter(request, blocked, chain);
         assertThat(blocked.getStatus()).isEqualTo(429);
 
-        Thread.sleep(150);
+        Thread.sleep(600);
 
         MockHttpServletResponse allowed = new MockHttpServletResponse();
         filter.doFilter(request, allowed, chain);
@@ -207,7 +207,7 @@ class RateLimitFilterTest {
         RateLimitFilter filter = new RateLimitFilter();
         FilterChain chain = mock(FilterChain.class);
 
-        for (int i = 0; i < 15; i++) {
+        for (int i = 0; i < 60; i++) {
             MockHttpServletRequest request = new MockHttpServletRequest("GET", "/api/tests/" + i);
             request.setRemoteAddr("10.0.0.11");
             filter.doFilter(request, new MockHttpServletResponse(), chain);
@@ -219,7 +219,7 @@ class RateLimitFilterTest {
         filter.doFilter(blockedRequest, blocked, chain);
 
         assertThat(blocked.getStatus()).isEqualTo(429);
-        verify(chain, times(15)).doFilter(any(), any());
+        verify(chain, times(60)).doFilter(any(), any());
     }
 
     @Test
@@ -228,7 +228,7 @@ class RateLimitFilterTest {
         FilterChain chain = mock(FilterChain.class);
         MockHttpServletRequest request = request("10.0.0.12");
 
-        for (int i = 0; i < 15; i++) {
+        for (int i = 0; i < 60; i++) {
             filter.doFilter(request, new MockHttpServletResponse(), chain);
         }
 
