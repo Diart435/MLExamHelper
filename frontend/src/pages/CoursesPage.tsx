@@ -309,7 +309,6 @@ const CourseView = ({ course, onBack }: CourseViewProps) => {
   }, [course.id]);
 
   useEffect(() => { fetchTests(); }, [fetchTests]);
-  useEffect(() => { fetchMaterials(); }, [fetchMaterials]);
 
   return (
     <div className="course-page">
