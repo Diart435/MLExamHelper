@@ -28,8 +28,8 @@ public class RateLimitFilter extends OncePerRequestFilter {
 
     public RateLimitFilter() {
         this(Bandwidth.builder()
-                .capacity(15)
-                .refillGreedy(15, Duration.ofMinutes(1))
+                .capacity(60)
+                .refillGreedy(60, Duration.ofMinutes(1))
                 .build());
     }
 
