@@ -15,6 +15,7 @@ import com.examassistant.tests.entity.MaterialsTest;
 import com.examassistant.tests.enums.TestStatus;
 import com.examassistant.tests.mapper.TestMapper;
 import com.examassistant.tests.repository.MaterialsTestRepository;
+import com.examassistant.tests.repository.StudentAttemptRepository;
 import com.examassistant.tests.repository.TestRepository;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -52,6 +53,8 @@ class TestsServiceTest {
     private Producer redisProducer;
     @Mock
     private MaterialsTestRepository materialsTestRepository;
+    @Mock
+    private StudentAttemptRepository attemptRepository;
 
     @InjectMocks
     private TestsService testsService;
@@ -182,6 +185,64 @@ class TestsServiceTest {
                 .hasMessageContaining("unknown");
 
         verifyNoInteractions(testRepository, courseService);
+    }
+
+    @Test
+    void search_attachesLastAttemptIdAndGrade() {
+        Pageable pageable = PageRequest.of(0, 10);
+        com.examassistant.tests.entity.Test test = TestFixtures.test();
+        TestsResponse response = new TestsResponse();
+        when(testRepository.findByCourseOwnerId(TestFixtures.USER_ID, null, pageable))
+                .thenReturn(new PageImpl<>(List.of(test), pageable, 1));
+        when(testMapper.toResponse(test)).thenReturn(response);
+        when(attemptRepository.findLastAttemptsForTests(
+                TestFixtures.USER_ID, List.of(TestFixtures.TEST_ID)))
+                .thenReturn(List.<Object[]>of(
+                        new Object[]{TestFixtures.TEST_ID, TestFixtures.ATTEMPT_ID, 5}));
+
+        Page<TestsResponse> result =
+                testsService.search(new TestFilter(), pageable, TestFixtures.USER_ID);
+
+        assertThat(result.getContent()).containsExactly(response);
+        assertThat(response.getLastAttemptId()).isEqualTo(TestFixtures.ATTEMPT_ID);
+        assertThat(response.getLastGrade()).isEqualTo(5);
+    }
+
+    @Test
+    void search_attemptWithoutGrade_leavesLastGradeNull() {
+        Pageable pageable = PageRequest.of(0, 10);
+        com.examassistant.tests.entity.Test test = TestFixtures.test();
+        TestsResponse response = new TestsResponse();
+        when(testRepository.findByCourseOwnerId(TestFixtures.USER_ID, null, pageable))
+                .thenReturn(new PageImpl<>(List.of(test), pageable, 1));
+        when(testMapper.toResponse(test)).thenReturn(response);
+        when(attemptRepository.findLastAttemptsForTests(
+                TestFixtures.USER_ID, List.of(TestFixtures.TEST_ID)))
+                .thenReturn(List.<Object[]>of(
+                        new Object[]{TestFixtures.TEST_ID, TestFixtures.ATTEMPT_ID, null}));
+
+        testsService.search(new TestFilter(), pageable, TestFixtures.USER_ID);
+
+        assertThat(response.getLastAttemptId()).isEqualTo(TestFixtures.ATTEMPT_ID);
+        assertThat(response.getLastGrade()).isNull();
+    }
+
+    @Test
+    void search_noAttempts_leavesLastAttemptFieldsEmpty() {
+        Pageable pageable = PageRequest.of(0, 10);
+        com.examassistant.tests.entity.Test test = TestFixtures.test();
+        TestsResponse response = new TestsResponse();
+        when(testRepository.findByCourseOwnerId(TestFixtures.USER_ID, null, pageable))
+                .thenReturn(new PageImpl<>(List.of(test), pageable, 1));
+        when(testMapper.toResponse(test)).thenReturn(response);
+        when(attemptRepository.findLastAttemptsForTests(
+                TestFixtures.USER_ID, List.of(TestFixtures.TEST_ID)))
+                .thenReturn(List.of());
+
+        testsService.search(new TestFilter(), pageable, TestFixtures.USER_ID);
+
+        assertThat(response.getLastAttemptId()).isNull();
+        assertThat(response.getLastGrade()).isNull();
     }
 
     @Test
