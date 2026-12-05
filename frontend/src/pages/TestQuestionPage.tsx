@@ -10,7 +10,7 @@ import './TestQuestionPage.css';
 
 /* ===================== ВСПОМОГАТЕЛЬНОЕ ===================== */
 
-const OPEN_ANSWER_MAX = 30;
+const OPEN_ANSWER_MAX = 140;
 
 const isAnswered = (value: AnswerValue | undefined): boolean =>
   Array.isArray(value) ? value.length > 0 : typeof value === 'string' && value.trim() !== '';
