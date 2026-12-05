@@ -74,8 +74,9 @@ function App() {
           <Route path="/courses/:courseId/materials" element={<MaterialsPage />} />
           <Route path="/tests" element={<TestsPage />} />
           <Route path="/tests/:testId/take" element={<TestQuestionPage />} />
+          <Route path="/attempts/:attemptId/results" element={<ResultsPage />} />
           <Route path="/attempts/:attemptId/review" element={<TestReviewPage />} />
-          <Route path="/results" element={<ResultsPage />} />
+
           <Route path="/analytics" element={<AnalyticsPage />} />
           <Route path="/courses/:courseId/tests/create" element={<CreateTestPage />}/>
         </Route>
