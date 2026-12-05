@@ -304,14 +304,23 @@ function decodeCorrect(q: TestQuestion, m: AnswerMap): { ids?: string[]; accepte
  * Бэкенд ставит isCorrect = (score >= 0.5), поэтому для вопросов с несколькими
  * вариантами опираемся на score: полный балл — верно, неполный — частично.
  */
-function gradeOf(q: TestQuestion, a: BackendAnswer | undefined): ReviewStatus {
+function statusOf(isOpen: boolean, a: BackendAnswer | undefined): ReviewStatus {
   const score = a?.score == null ? null : Number(a.score);
-  if (q.type !== 'open_answer' && score !== null) {
+  if (!isOpen && score !== null) {
     return score >= 1 ? 'correct' : score > 0 ? 'partial' : 'wrong';
   }
   if (a?.isCorrect === true) return 'correct';
   return score !== null && score > 0 ? 'partial' : 'wrong';
 }
+
+function gradeOf(q: TestQuestion, a: BackendAnswer | undefined): ReviewStatus {
+  return statusOf(q.type === 'open_answer', a);
+}
+
+/** Тип вопроса по форме ответа ({ text } / { reference_answer } — короткий ответ), чтобы не грузить вопросы теста. */
+const isOpenAnswer = (a: BackendAnswer): boolean =>
+  (a.studentAnswer != null && 'text' in a.studentAnswer) ||
+  (a.correctAnswer != null && 'reference_answer' in a.correctAnswer);
 
 function toReview(attempt: BackendAttempt, test: TestData): ReviewData {
   const byQuestion = new Map(attempt.answers.map((a) => [a.questionId, a]));
@@ -376,6 +385,51 @@ export const draftStore = {
     try { localStorage.removeItem(draftKey(testId)); } catch { /* ignore */ }
   },
 };
+
+/* ===================== ГОТОВНОСТЬ К СЕССИИ ===================== */
+/* Готовность курса = верные ответы / все вопросы, созданные в тестах курса.
+   Верные берём из последней попытки каждого теста. Законченная попытка не меняется,
+   поэтому число верных кэшируем по attemptId: запрос за попыткой нужен один раз. */
+
+export interface CourseReadiness {
+  testsCount: number;
+  correct: number;
+  total: number;
+  percent: number; // 0..100, целое
+}
+
+const attemptStatsKey = (attemptId: string) => `exam-assistant:attempt-correct:${attemptId}`;
+
+export const attemptStatsStore = {
+  get(attemptId: string): number | null {
+    try {
+      const raw = localStorage.getItem(attemptStatsKey(attemptId));
+      if (raw == null) return null;
+      const n = Number(raw);
+      return Number.isInteger(n) && n >= 0 ? n : null;
+    } catch {
+      return null;
+    }
+  },
+  save(attemptId: string, correct: number): void {
+    try { localStorage.setItem(attemptStatsKey(attemptId), String(correct)); } catch { /* квота */ }
+  },
+};
+
+/** Сколько ответов попытки верны. null — попытка ещё проверяется или недоступна. */
+async function correctInAttempt(attemptId: string): Promise<number | null> {
+  const cached = attemptStatsStore.get(attemptId);
+  if (cached != null) return cached;
+  try {
+    const attempt = (await apiClient.get<BackendAttempt>(`/attempts/${attemptId}`)).data;
+    if (attempt.finishedAt == null) return null; // ML ещё проверяет — не кэшируем
+    const correct = attempt.answers.filter((a) => statusOf(isOpenAnswer(a), a) === 'correct').length;
+    attemptStatsStore.save(attemptId, correct);
+    return correct;
+  } catch {
+    return null;
+  }
+}
 
 /* ===================== API ===================== */
 
@@ -455,6 +509,33 @@ export const testsApi = {
     const { attemptId } = (await apiClient.post<{ attemptId: string }>(`/tests/${test.id}/attempts`, body)).data;
     attemptTimeStore.finish(test.id, attemptId); // время прохождения для страницы итогов
     return attemptId;
+  },
+
+  /**
+   * Готовность курса к сессии: верные ответы последних попыток / все вопросы тестов курса.
+   * Тест без попытки даёт 0 верных, но его вопросы входят в знаменатель.
+   */
+  async courseReadiness(courseId: string): Promise<CourseReadiness> {
+    const items = (await fetchRows({ courseId })).map(mapRow);
+    let total = 0;
+    let correct = 0;
+    await Promise.all(
+      items.map(async (item) => {
+        const count = item.questionCount ?? 0;
+        total += count;
+        if (count === 0) return;
+        const attemptId = item.lastAttemptId ?? savedAttemptStore.load(item.id)?.attemptId;
+        if (!attemptId) return;
+        const right = await correctInAttempt(attemptId);
+        correct += Math.min(right ?? 0, count); // верных не может быть больше вопросов теста
+      }),
+    );
+    return {
+      testsCount: items.length,
+      correct,
+      total,
+      percent: total > 0 ? Math.round((correct / total) * 100) : 0,
+    };
   },
 
   /** GET /api/attempts/{id}. null — ML ещё проверяет (finishedAt пуст), нужно опросить позже. */

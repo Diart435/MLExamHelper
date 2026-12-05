@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useLocation, useNavigate, useOutletContext, useParams } from 'react-router-dom';
 import {
-  attemptTimeStore, savedAttemptStore, TYPE_LABEL,
+  attemptTimeStore, attemptStatsStore, savedAttemptStore, TYPE_LABEL,
   type QuestionType, type ReviewData, type ReviewStatus,
 } from '../api/tests';
 import { useAttemptReview } from '../utils/useAttemptReview';
@@ -160,6 +160,8 @@ const ResultsPage = () => {
       grade: review.grade,
       savedAt: Date.now(),
     });
+    // Верные ответы нужны «готовности к сессии» на странице курсов
+    attemptStatsStore.save(review.id, review.questions.filter((q) => q.status === 'correct').length);
   }, [review]);
 
   useEffect(() => {
