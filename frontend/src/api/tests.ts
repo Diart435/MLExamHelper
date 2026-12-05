@@ -110,6 +110,51 @@ export const savedAttemptStore = {
   },
 };
 
+/* ===================== ВРЕМЯ ПРОХОЖДЕНИЯ (localStorage) ===================== */
+/* Бэкенд времени прохождения не знает: startedAt ставится в момент отправки ответов,
+   а finishedAt — когда ML закончил проверку, то есть их разница это время проверки.
+   Поэтому замеряем на фронте: от первого открытия теста до отправки (пауза и
+   «Сохранить и выйти» тоже входят — так же, как живёт черновик ответов).
+   Время хранится в этом браузере; на другом устройстве его просто не будет. */
+
+const testStartedKey = (testId: string) => `exam-assistant:test-started:${testId}`;
+const attemptSpentKey = (attemptId: string) => `exam-assistant:attempt-spent:${attemptId}`;
+
+export const attemptTimeStore = {
+  /** Вызывается при открытии теста; повторные вызовы (обновление страницы) старт не сбрасывают. */
+  begin(testId: string): void {
+    try {
+      if (localStorage.getItem(testStartedKey(testId)) == null) {
+        localStorage.setItem(testStartedKey(testId), String(Date.now()));
+      }
+    } catch { /* квота / приватный режим */ }
+  },
+  /** Фиксирует длительность попытки в секундах и сбрасывает старт (следующая попытка считается заново). */
+  finish(testId: string, attemptId: string): void {
+    try {
+      const started = Number(localStorage.getItem(testStartedKey(testId)));
+      localStorage.removeItem(testStartedKey(testId));
+      if (!Number.isFinite(started) || started <= 0) return;
+      const seconds = Math.max(0, Math.round((Date.now() - started) / 1000));
+      localStorage.setItem(attemptSpentKey(attemptId), String(seconds));
+    } catch { /* ignore */ }
+  },
+  /** Секунды, потраченные на попытку, или null, если время не замерялось (другое устройство и т.п.). */
+  get(attemptId: string): number | null {
+    try {
+      const raw = localStorage.getItem(attemptSpentKey(attemptId));
+      if (raw == null) return null;
+      const n = Number(raw);
+      return Number.isFinite(n) && n >= 0 ? n : null;
+    } catch {
+      return null;
+    }
+  },
+  clearStart(testId: string): void {
+    try { localStorage.removeItem(testStartedKey(testId)); } catch { /* ignore */ }
+  },
+};
+
 /* ===================== ФОРМАТ БЭКЕНДА ===================== */
 /* Один в один с Java: TestDTO, TestsResponse, QuestionResponse, AttemptResponse.
    Enum'ы в ответах приходят ИМЕНАМИ (CREATED, EASY), а в запросе difficulty — значением (easy). */
@@ -130,7 +175,6 @@ interface BackendTestRow {
   statusTest: string;
   difficulty: string | null;
   amountQuestions: string | null;
-  // Пока не отдаются бэкендом (см. предложения к API); если появятся — подхватятся сами
   courseId?: string;
   createdAt?: string;
   lastAttemptId?: string | null;
@@ -382,6 +426,7 @@ export const testsApi = {
   /** DELETE /api/tests/{id} */
   async remove(testId: string): Promise<void> {
     await apiClient.delete(`/tests/${testId}`);
+    attemptTimeStore.clearStart(testId);
   },
 
   /** GET /api/tests/{id} + GET /api/tests/{id}/questions (+ название курса). Ответов в вопросах нет. */
@@ -407,7 +452,9 @@ export const testsApi = {
         return studentAnswer ? [{ questionId: q.id, student_answer: studentAnswer }] : [];
       }),
     };
-    return (await apiClient.post<{ attemptId: string }>(`/tests/${test.id}/attempts`, body)).data.attemptId;
+    const { attemptId } = (await apiClient.post<{ attemptId: string }>(`/tests/${test.id}/attempts`, body)).data;
+    attemptTimeStore.finish(test.id, attemptId); // время прохождения для страницы итогов
+    return attemptId;
   },
 
   /** GET /api/attempts/{id}. null — ML ещё проверяет (finishedAt пуст), нужно опросить позже. */
