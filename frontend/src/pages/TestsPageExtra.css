@@ -20,3 +20,167 @@
   color: #B3262B;
   font-size: 15px;
 }
+
+/* =========================================================
+   КАРТОЧКИ ТЕСТОВ
+   ========================================================= */
+.tests-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+  gap: 24px;
+}
+
+.test-card {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 22px;
+  background: #fff;
+  border: 3px solid #BE9FF6;
+  border-radius: 20px;
+  transition: transform 0.2s ease, box-shadow 0.2s ease;
+}
+
+.test-card:hover {
+  transform: translateY(-4px);
+  box-shadow: 0 10px 20px rgba(190, 159, 246, 0.18);
+}
+
+.test-card--draft {
+  border-color: #56BD54;
+}
+
+.test-card__header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.test-card__titles {
+  min-width: 0;
+}
+
+.test-card__title {
+  margin: 0;
+  font-family: 'BrokenLed', 'Tektur', sans-serif;
+  font-size: 22px;
+  line-height: 1.2;
+  word-break: break-word;
+}
+
+.test-card__course {
+  margin: 4px 0 0;
+  font-size: 14px;
+  color: #707071;
+}
+
+.test-card__meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.test-card__meta-item {
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: #F5F0FF;
+  font-size: 13px;
+  color: #4b4b4b;
+}
+
+.test-card__grades {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.test-card__grade {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.test-card__grade-label {
+  font-size: 14px;
+  color: #707071;
+}
+
+.test-card__draft-badge {
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: #E6FBE5;
+  border: 1px solid #56BD54;
+  color: #2f7d2d;
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.test-card__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: auto;
+  padding-top: 14px;
+  border-top: 2px dashed #E3D4FF;
+}
+
+.test-card__btn {
+  padding: 9px 18px;
+  border-radius: 12px;
+  border: 2px solid transparent;
+  font-family: 'Tektur', sans-serif;
+  font-size: 15px;
+  cursor: pointer;
+  transition: background 0.2s, color 0.2s, border-color 0.2s;
+}
+
+.test-card__btn--primary {
+  background: #000;
+  border-color: #000;
+  color: #fff;
+}
+
+.test-card__btn--primary:hover {
+  background: #2f2f2f;
+}
+
+.test-card__btn--ghost {
+  background: #E3D4FF;
+  border-color: #BE9FF6;
+  color: #000;
+}
+
+.test-card__btn--ghost:hover {
+  background: #d4c0ff;
+}
+
+.test-card__btn--danger {
+  background: transparent;
+  border-color: transparent;
+  color: #B3262B;
+  margin-left: auto;
+}
+
+.test-card__btn--danger:hover {
+  background: #FFE3E3;
+  border-color: #E5484D;
+}
+
+.test-card__hint {
+  align-self: center;
+  font-size: 14px;
+  color: #707071;
+}
+
+@media (max-width: 768px) {
+  .tests-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .test-card__btn--danger {
+    margin-left: 0;
+  }
+}

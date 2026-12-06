@@ -45,6 +45,7 @@ const CabinetLayout = () => {
 
   const isCoursesPage = location.pathname === '/courses';
   const isTestsPage = location.pathname === '/tests';
+  const isAnalyticsPage = location.pathname === '/analytics';
   const isCreateTestPage = location.pathname.includes('/tests/create');
   const materialsMatch = location.pathname.match(/^\/courses\/([^/]+)\/materials\/?$/);
   const isMaterialsRoute = location.pathname === '/materials' || location.pathname === '/materials/';
@@ -176,6 +177,13 @@ const CabinetLayout = () => {
           </div>
         )}
 
+        {isAnalyticsPage && (
+          <div className="tests-header-box">
+            <h1 className="tests-title">Мой прогресс</h1>
+            <p className="tests-subtitle">Все курсы</p>
+          </div>
+        )}
+
         {isMaterialsPage && (
           <div className="courses-header-box">
             <h1 className="courses-title">Материалы</h1>
@@ -198,7 +206,9 @@ const CabinetLayout = () => {
       <div
         className={`cabinet-outlet${
           isCoursesPage || isMaterialsPage ? ' cabinet-outlet--courses' : ''
-        }${isTestsPage || isCreateTestPage ? ' cabinet-outlet--tests' : ''}`}
+        }${isTestsPage || isCreateTestPage ? ' cabinet-outlet--tests' : ''}${
+          isAnalyticsPage ? ' cabinet-outlet--analytics' : ''
+        }`}
       >
         <Outlet />
       </div>

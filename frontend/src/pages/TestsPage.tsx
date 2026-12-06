@@ -4,7 +4,9 @@ import './TestsPageExtra.css';
 import { useNavigate } from 'react-router-dom';
 
 import { coursesApi } from '../api/courses';
-import { testsApi, savedAttemptStore, type TestListItem } from '../api/tests';
+import {
+  testsApi, savedAttemptStore, draftStore, DIFFICULTY_LABEL, type TestListItem,
+} from '../api/tests';
 import apiClient from '../api/client';
 
 /* ===================== ВСПОМОГАТЕЛЬНОЕ ===================== */
@@ -277,79 +279,121 @@ const TestsPage = () => {
         </button>
       </div>
 
-      {/* Таблица тестов с ушком */}
+      {/* Карточки тестов */}
       <div className="tabbed-section">
         <h2 className="panel-title tab-header">Все тесты</h2>
 
         <div className="course-panel tabbed-panel">
-          <div className="table-head">
-            <div className="col-name">Название</div>
-            <div className="col-course">Курс</div>
-            <div className="col-date">Дата</div>
-            <div className="col-questions">Вопросов</div>
-            <div className="col-grade">Оценка</div>
-            <div className="col-status">Статус</div>
-            <div className="col-actions">Действия</div>
-          </div>
-
-          <div className="table-body">
-            {loading ? (
-              <div className="empty-state">Загрузка тестов…</div>
-            ) : error ? (
-              <div className="empty-state" style={{ color: '#e64646' }}>
-                <p>{error}</p>
-                <button onClick={() => loadTests()} className="btn-create-test" style={{ marginTop: '10px' }}>
-                  Повторить
-                </button>
-              </div>
-            ) : filteredTests.length === 0 ? (
-              <div className="empty-state">Тесты не найдены</div>
-            ) : (
-              filteredTests.map((test) => {
+          {loading ? (
+            <div className="empty-state">Загрузка тестов…</div>
+          ) : error ? (
+            <div className="empty-state" style={{ color: '#e64646' }}>
+              <p>{error}</p>
+              <button onClick={() => loadTests()} className="btn-create-test" style={{ marginTop: '10px' }}>
+                Повторить
+              </button>
+            </div>
+          ) : filteredTests.length === 0 ? (
+            <div className="empty-state">Тесты не найдены</div>
+          ) : (
+            <div className="tests-grid">
+              {filteredTests.map((test) => {
                 const view = STATUS_VIEW[test.status] ?? { label: test.status, className: 'status-badge--progress' };
                 const isReady = test.status === 'CREATED' || test.status === 'PASSED';
+                const hasDraft = isReady && draftStore.hasMeaningfulDraft(test.id);
+                const difficulty = test.difficulty ? DIFFICULTY_LABEL[test.difficulty] : null;
+
+                const startTest = (fresh = false) => {
+                  if (fresh) draftStore.clear(test.id);
+                  navigate(`/tests/${test.id}/take`);
+                };
 
                 return (
-                  <div key={test.id} className="table-row">
-                    <div className="col-name font-medium">{test.title}</div>
-                    <div className="col-course">{test.courseName ?? '—'}</div>
-                    <div className="col-date">{formatDate(test.createdAt)}</div>
-                    <div className="col-questions">{test.questionCount ?? '—'}</div>
-
-                    <div className="col-grade">
-                      {test.lastGrade != null ? (
-                        <span className="grade-badge">{test.lastGrade}</span>
-                      ) : (
-                        <span className="grade-badge grade-badge--empty">-</span>
-                      )}
-                    </div>
-
-                    <div className="col-status">
+                  <article key={test.id} className={`test-card${hasDraft ? ' test-card--draft' : ''}`}>
+                    <div className="test-card__header">
+                      <div className="test-card__titles">
+                        <h3 className="test-card__title">{test.title}</h3>
+                        <p className="test-card__course">{test.courseName || 'Без курса'}</p>
+                      </div>
                       <span className={`status-badge ${view.className}`}>{view.label}</span>
                     </div>
 
-                    <div className="col-actions">
-                      {isReady && (
-                        <button className="action-btn" onClick={() => navigate(`/tests/${test.id}/take`)}>
-                          Пройти
-                        </button>
+                    <div className="test-card__meta">
+                      <span className="test-card__meta-item" title="Дата создания">
+                        {formatDate(test.createdAt)}
+                      </span>
+                      <span className="test-card__meta-item">
+                        {test.questionCount ?? '—'} вопр.
+                      </span>
+                      {difficulty && <span className="test-card__meta-item">{difficulty}</span>}
+                    </div>
+
+                    <div className="test-card__grades">
+                      <div className="test-card__grade">
+                        <span className="test-card__grade-label">Оценка</span>
+                        {test.lastGrade != null ? (
+                          <span className="grade-badge">{test.lastGrade}</span>
+                        ) : (
+                          <span className="grade-badge grade-badge--empty">—</span>
+                        )}
+                      </div>
+                      {hasDraft && <span className="test-card__draft-badge">Черновик сохранён</span>}
+                    </div>
+
+                    <div className="test-card__actions">
+                      {isReady ? (
+                        hasDraft ? (
+                          <>
+                            <button
+                              className="test-card__btn test-card__btn--primary"
+                              onClick={() => startTest(false)}
+                            >
+                              Продолжить
+                            </button>
+                            <button
+                              className="test-card__btn test-card__btn--ghost"
+                              onClick={() => startTest(true)}
+                            >
+                              Начать заново
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            className="test-card__btn test-card__btn--primary"
+                            onClick={() => startTest(false)}
+                          >
+                            Начать
+                          </button>
+                        )
+                      ) : test.status === 'CREATING' ? (
+                        <span className="test-card__hint">Генерируем вопросы…</span>
+                      ) : (
+                        <span className="test-card__hint">Прохождение недоступно</span>
                       )}
+
                       {test.lastAttemptId && (
-                        <button className="action-btn" onClick={() => navigate(`/attempts/${test.lastAttemptId}/review`)}>
+                        <button
+                          className="test-card__btn test-card__btn--ghost"
+                          onClick={() => navigate(`/attempts/${test.lastAttemptId}/review`)}
+                        >
                           Разбор
                         </button>
                       )}
-                      {test.status === 'CREATING' ? (
-                        <span className="row-hint">Генерируем вопросы…</span>
-                      ) : (
-                        <button className="action-btn" onClick={() => handleDelete(test)}>Удалить</button>
+
+                      {test.status !== 'CREATING' && (
+                        <button
+                          className="test-card__btn test-card__btn--danger"
+                          onClick={() => handleDelete(test)}
+                        >
+                          Удалить
+                        </button>
                       )}
                     </div>
-                  </div>
+                  </article>
                 );
-              })
-            )}
-          </div>
+              })}
+            </div>
+          )}
         </div>
       </div>
 

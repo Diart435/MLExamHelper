@@ -381,6 +381,24 @@ export const draftStore = {
   save(testId: string, draft: Draft): void {
     try { localStorage.setItem(draftKey(testId), JSON.stringify(draft)); } catch { /* квота / приватный режим */ }
   },
+  /**
+   * Есть ли в черновике что-то осмысленное (ответы или отметки).
+   * Пустой черновик сохраняется сразу при открытии теста, поэтому одного наличия
+   * записи в localStorage недостаточно, чтобы предлагать «Продолжить».
+   */
+  hasMeaningfulDraft(testId: string): boolean {
+    try {
+      const raw = localStorage.getItem(draftKey(testId));
+      if (!raw) return false;
+      const d = JSON.parse(raw) as Partial<Draft>;
+      const hasAnswer = Object.values(d.answers ?? {}).some((value) =>
+        Array.isArray(value) ? value.length > 0 : typeof value === 'string' && value.trim() !== '',
+      );
+      return hasAnswer || (d.marked ?? []).length > 0;
+    } catch {
+      return false;
+    }
+  },
   clear(testId: string): void {
     try { localStorage.removeItem(draftKey(testId)); } catch { /* ignore */ }
   },
