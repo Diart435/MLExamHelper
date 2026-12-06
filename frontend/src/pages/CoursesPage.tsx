@@ -10,6 +10,7 @@ import {
   mapCourseDtoToUI 
 } from '../api/courses';
 import apiClient from '../api/client';
+import { testsApi } from '../api/tests';
 
 /* ===================== ТИПЫ (UI-модели) ===================== */
 type MaterialStatus = 'done' | 'progress' | 'error';
@@ -416,18 +417,18 @@ const CoursesPage = () => {
       const pageResponse = await coursesApi.getAll(params);
       const uiCourses = await Promise.all(
         pageResponse.content.map(async (dto) => {
-          const [matRes, testRes] = await Promise.allSettled([
+          const [matRes, readinessRes] = await Promise.allSettled([
             apiClient.get<MaterialPage>('/materials', {
               params: { courseId: dto.courseId, page: 0, size: 1 },
             }),
-            apiClient.get<{ totalElements: number }>('/tests', {
-              params: { courseId: dto.courseId, page: 0, size: 1 },
-            }),
+            // число тестов и готовность к сессии: верные ответы / все вопросы тестов курса
+            testsApi.courseReadiness(dto.courseId),
           ]);
 
           return mapCourseDtoToUI(dto, {
             materialsCount: matRes.status === 'fulfilled' ? matRes.value.data.totalElements ?? 0 : 0,
-            testsCount: testRes.status === 'fulfilled' ? testRes.value.data.totalElements ?? 0 : 0,
+            testsCount: readinessRes.status === 'fulfilled' ? readinessRes.value.testsCount : 0,
+            progress: readinessRes.status === 'fulfilled' ? readinessRes.value.percent : 0,
           });
         }),
       );
