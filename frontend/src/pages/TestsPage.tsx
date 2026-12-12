@@ -4,7 +4,7 @@ import './TestsPageExtra.css';
 import { useNavigate } from 'react-router-dom';
 
 import { coursesApi } from '../api/courses';
-import { testsApi, savedAttemptStore, draftStore, type TestListItem } from '../api/tests';
+import { testsApi, savedAttemptStore, type TestListItem } from '../api/tests';
 import apiClient from '../api/client';
 
 /* ===================== ВСПОМОГАТЕЛЬНОЕ ===================== */
@@ -308,17 +308,15 @@ const TestsPage = () => {
               filteredTests.map((test) => {
                 const view = STATUS_VIEW[test.status] ?? { label: test.status, className: 'status-badge--progress' };
                 const isReady = test.status === 'CREATED' || test.status === 'PASSED';
-                const hasDraft = draftStore.hasMeaningfulDraft(test.id);
-                const hasAttempt = !!test.lastAttemptId;
 
                 return (
                   <div key={test.id} className="table-row">
                     <div className="col-name font-medium">{test.title}</div>
-                    <div className="col-course">{test.courseName ?? '—'}</div>
-                    <div className="col-date">{formatDate(test.createdAt)}</div>
-                    <div className="col-questions">{test.questionCount ?? '—'}</div>
+                    <div className="col-course" data-label="Курс">{test.courseName ?? '—'}</div>
+                    <div className="col-date" data-label="Дата">{formatDate(test.createdAt)}</div>
+                    <div className="col-questions" data-label="Вопросов">{test.questionCount ?? '—'}</div>
 
-                    <div className="col-grade">
+                    <div className="col-grade" data-label="Оценка">
                       {test.lastGrade != null ? (
                         <span className="grade-badge">{test.lastGrade}</span>
                       ) : (
@@ -326,38 +324,23 @@ const TestsPage = () => {
                       )}
                     </div>
 
-                    <div className="col-status">
+                    <div className="col-status" data-label="Статус">
                       <span className={`status-badge ${view.className}`}>{view.label}</span>
                     </div>
 
                     <div className="col-actions">
-                      {isReady && !hasAttempt && !hasDraft && (
+                      {isReady && (
                         <button className="action-btn" onClick={() => navigate(`/tests/${test.id}/take`)}>
-                          Начать
+                          Пройти
                         </button>
                       )}
-                      {isReady && !hasAttempt && hasDraft && (
-                        <>
-                          <button className="action-btn" onClick={() => navigate(`/tests/${test.id}/take`)}>
-                            Продолжить
-                          </button>
-                          <button className="action-btn" onClick={() => { draftStore.clear(test.id); navigate(`/tests/${test.id}/take`); }}>
-                            Начать заново
-                          </button>
-                        </>
-                      )}
-                      {hasAttempt && (
+                      {test.lastAttemptId && (
                         <button className="action-btn" onClick={() => navigate(`/attempts/${test.lastAttemptId}/review`)}>
                           Разбор
                         </button>
                       )}
                       {test.status === 'CREATING' ? (
                         <span className="row-hint">Генерируем вопросы…</span>
-                      ) : test.status === 'ERROR' ? (
-                        <>
-                          <span className="row-hint">Недоступно</span>
-                          <button className="action-btn" onClick={() => handleDelete(test)}>Удалить</button>
-                        </>
                       ) : (
                         <button className="action-btn" onClick={() => handleDelete(test)}>Удалить</button>
                       )}

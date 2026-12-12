@@ -206,10 +206,7 @@
 
 /* ---------- адаптив и «уменьшить движение» ---------- */
 
-@media (max-width: 1000px) {
-  .tqres-summary { gap: 28px; justify-content: center; }
-  .tqres-facts { min-width: 0; flex-basis: 100%; }
-}
+
 
 @media (prefers-reduced-motion: reduce) {
   .tqres-ring-fill,

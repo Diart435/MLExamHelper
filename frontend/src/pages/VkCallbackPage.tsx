@@ -10,7 +10,7 @@ const VkCallbackPage = () => {
   const [error, setError] = useState('');
   if (error) {
     return (
-      <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: '100vh', flexDirection: 'column' }}>
+      <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: 'var(--stage-h)', flexDirection: 'column' }}>
         <h2 style={{ color: '#e64646' }}>{error}</h2>
         <p>Перенаправление на страницу входа...</p>
       </div>
@@ -42,7 +42,7 @@ const VkCallbackPage = () => {
 
   // Пока идет запрос, показываем лоадер
   return (
-    <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: '100vh' }}>
+    <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: 'var(--stage-h)' }}>
       <h2>Выполняется вход через VK ID...</h2>
     </div>
   );

@@ -8,6 +8,25 @@ const CabinetLayout = () => {
   const location = useLocation();
   const { courseId } = useParams<{ courseId: string }>();
   const [courseTitle, setCourseTitle] = useState('');
+  const [menuOpen, setMenuOpen] = useState(false);
+  // на широком экране меню сворачивается кнопкой; выбор запоминаем
+  const [collapsed, setCollapsed] = useState(() => localStorage.getItem('sidebarCollapsed') === '1');
+
+  const toggleMenu = () => {
+    if (window.matchMedia('(max-width: 900px)').matches) {
+      setMenuOpen((v) => !v);
+    } else {
+      setCollapsed((v) => {
+        localStorage.setItem('sidebarCollapsed', v ? '0' : '1');
+        return !v;
+      });
+    }
+  };
+
+  // закрываем выезжающее меню при переходе на другую страницу
+  useEffect(() => {
+    setMenuOpen(false);
+  }, [location.pathname]);
   const checkAuth = useAuthStore((state) => state.checkAuth);
   const logout = useAuthStore((state) => state.logout);
   const firstName = useAuthStore((state) => state.firstName) || 'Пользователь';
@@ -64,11 +83,34 @@ const CabinetLayout = () => {
       .catch(() => setCourseTitle(''));
   }, [isCreateTestPage, materialsCourseId, courseId]);
 
+  const pageTitle = isCreateTestPage
+    ? `Мои тесты${courseTitle ? ` - ${courseTitle}` : ''}`
+    : isCoursesPage
+      ? 'Курсы'
+      : isTestsPage
+        ? 'Мои тесты'
+        : isMaterialsPage
+          ? 'Материалы'
+          : location.pathname.startsWith('/menu/settings')
+            ? 'Настройки'
+            : location.pathname.startsWith('/analytics')
+              ? 'Мой прогресс'
+              : location.pathname.endsWith('/take')
+                ? 'Прохождение теста'
+                : location.pathname.endsWith('/results')
+                  ? 'Результат теста'
+                  : location.pathname.endsWith('/review')
+                    ? 'Разбор ошибок'
+                    : '';
+
   return (
-    <div className="menu-page">
+    <div className={`menu-page${collapsed ? ' menu-page--collapsed' : ''}`}>
+      {menuOpen && (
+        <div className="sidebar-overlay" onClick={() => setMenuOpen(false)} aria-hidden="true" />
+      )}
       <div className="bg-circles-pattern" />
 
-      <aside className="sidebar-column v15_914">
+      <aside className={`sidebar-column v15_914${menuOpen ? ' is-open' : ''}`}>
         <div className="sidebar-header v15_916">
           <div className="logo-wrapper">
             <div className="ai-white-area">
@@ -89,8 +131,8 @@ const CabinetLayout = () => {
         <div className="user-profile-block v15_934">
           <div className="avatar-bg-circle" />
           <div className="avatar-circle v15_935">{userInitials}</div>
-          <h2 className="user-name v15_940">{fullName}</h2>
-          <p className="user-role v15_939">{userRole}</p>
+          <h2 className="user-name v15_940" title={fullName}>{fullName}</h2>
+          <p className="user-role v15_939" title={userRole}>{userRole}</p>
         </div>
 
         <nav className="sidebar-menu">
@@ -157,9 +199,23 @@ const CabinetLayout = () => {
       </aside>
 
       <div className="main-content-area v15_913">
-        <button className="logout-btn" onClick={handleLogout}>
-          Выйти
-        </button>
+        <div className="cabinet-topbar">
+          <button
+            type="button"
+            className="menu-toggle"
+            aria-label="Свернуть или развернуть меню"
+            aria-expanded={!collapsed || menuOpen}
+            onClick={toggleMenu}
+          >
+            <span />
+            <span />
+            <span />
+          </button>
+          <h1 className="cabinet-topbar-title">{pageTitle}</h1>
+          <button className="logout-btn" onClick={handleLogout}>
+            Выйти
+          </button>
+        </div>
 
         {isCoursesPage && (
           <div className="courses-header-box">
@@ -177,13 +233,6 @@ const CabinetLayout = () => {
           </div>
         )}
 
-        {isAnalyticsPage && (
-          <div className="tests-header-box">
-            <h1 className="tests-title">Мой прогресс</h1>
-            <p className="tests-subtitle">Все курсы</p>
-          </div>
-        )}
-
         {isMaterialsPage && (
           <div className="courses-header-box">
             <h1 className="courses-title">Материалы</h1>
@@ -195,15 +244,21 @@ const CabinetLayout = () => {
           </div>
         )}
 
+        {isAnalyticsPage && (
+          <div className="tests-header-box">
+            <h1 className="tests-title">Мой прогресс</h1>
+            <p className="tests-subtitle">Все курсы</p>
+          </div>
+        )}
+
         {isCreateTestPage && (
           <div className="tests-header-box">
             <h1 className="tests-title">Мои тесты - {courseTitle}</h1>
             <p className="tests-subtitle">Создание теста</p>
           </div>
         )}
-      </div>
 
-      <div
+        <div
         className={`cabinet-outlet${
           isCoursesPage || isMaterialsPage ? ' cabinet-outlet--courses' : ''
         }${isTestsPage || isCreateTestPage ? ' cabinet-outlet--tests' : ''}${
@@ -211,6 +266,7 @@ const CabinetLayout = () => {
         }`}
       >
         <Outlet />
+      </div>
       </div>
     </div>
   );
