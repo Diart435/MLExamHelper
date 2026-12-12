@@ -81,7 +81,7 @@ function App() {
           <Route path="/courses/:courseId/tests/create" element={<CreateTestPage />}/>
         </Route>
 
-        <Route path="/" element={<Navigate to="/menu" replace />} />
+        <Route path="/" element={<Navigate to="/WelcomePage" replace />} />
       </Routes>
     </BrowserRouter>
   );
