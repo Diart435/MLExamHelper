@@ -414,7 +414,11 @@ export interface CourseReadiness {
   correct: number;
   total: number;
   percent: number; // 0..100, целое
+  attempted: number;
 }
+
+export const gradeFromPercent = (percent: number): number =>
+  percent >= 90 ? 5 : percent >= 70 ? 4 : percent >= 50 ? 3 : 2;
 
 const attemptStatsKey = (attemptId: string) => `exam-assistant:attempt-correct:${attemptId}`;
 
@@ -537,6 +541,7 @@ export const testsApi = {
     const items = (await fetchRows({ courseId })).map(mapRow);
     let total = 0;
     let correct = 0;
+    let attempted = 0;
     await Promise.all(
       items.map(async (item) => {
         const count = item.questionCount ?? 0;
@@ -545,6 +550,7 @@ export const testsApi = {
         const attemptId = item.lastAttemptId ?? savedAttemptStore.load(item.id)?.attemptId;
         if (!attemptId) return;
         const right = await correctInAttempt(attemptId);
+        if (right != null) attempted += 1;
         correct += Math.min(right ?? 0, count); // верных не может быть больше вопросов теста
       }),
     );
@@ -553,6 +559,7 @@ export const testsApi = {
       correct,
       total,
       percent: total > 0 ? Math.round((correct / total) * 100) : 0,
+      attempted,
     };
   },
 

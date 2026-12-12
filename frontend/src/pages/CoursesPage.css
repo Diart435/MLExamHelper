@@ -58,6 +58,8 @@
 }
 
 .btn-create-course {
+  border: 2px solid #4A2A96;
+  box-shadow: 0 3px 0 #4A2A96;
   padding: 12px 24px;
   background: #BE9FF6;
   color: #fff;
@@ -70,9 +72,15 @@
   transition: background 0.2s;
 }
 
+.btn-create-course:active {
+  transform: translateY(2px);
+  box-shadow: 0 1px 0 #4A2A96;
+}
+
 .btn-create-course:hover {
   background: #925ff0;
 }
+.btn-create-course:focus-visible, .btn-back:focus-visible { outline: 3px solid #fff; outline-offset: 2px; }
 
 .courses-grid {
   display: grid;
@@ -472,15 +480,19 @@
 
 .btn-back {
   margin-top: 28px;
-  background: transparent;
-  border: none;
-  color: #925FF0;
+  background: rgba(255, 255, 255, 0.85);
+  border: 2px solid #4A2A96;
+  box-shadow: 0 3px 0 #4A2A96;
+  color: #4A2A96;
   font-family: 'Tektur', sans-serif;
   font-size: 16px;
   cursor: pointer;
-  padding: 6px 0;
+  padding: 8px 18px;
+  border-radius: 100px;
+  transition: background 0.2s, transform 0.1s, box-shadow 0.1s;
 }
-.btn-back:hover { text-decoration: underline; }
+.btn-back:hover { background: #fff; }
+.btn-back:active { transform: translateY(2px); box-shadow: 0 1px 0 #4A2A96; }
 
 .empty-state {
   text-align: center;
