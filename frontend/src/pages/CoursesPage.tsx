@@ -520,10 +520,10 @@ const CoursesPage = () => {
             {courses.map((course) => (
               <article key={course.id} className="course-card">
                 <div className="card-header">
-                  <h3 className="card-title">{course.title}</h3>
+                  <h3 className="card-title" title={course.title}>{course.title}</h3>
                   <span className="card-badge">{course.testsCount}</span>
                 </div>
-                <p className="card-description">{course.description || 'Нет описания'}</p>
+                <p className="card-description" title={course.description || undefined}>{course.description || 'Нет описания'}</p>
                 <ul className="card-stats-list">
                   <li>• {course.materialsCount} материалов</li>
                   <li>• {course.testsCount} тестов</li>

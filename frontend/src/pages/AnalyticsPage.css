@@ -1,15 +1,6 @@
-@import url('https://fonts.googleapis.com/css2?family=BrokenLed&family=Tektur:wght@400;500;600&display=swap');
-
 /* =========================================================
    «МОЙ ПРОГРЕСС»
    ========================================================= */
-
-/* Заголовок «Мой прогресс» живёт в общей шапке CabinetLayout,
-   поэтому контент начинается под ней — как на /tests и /courses. */
-.cabinet-outlet--analytics {
-  top: 136px !important;
-  height: calc(100% - 136px) !important;
-}
 
 .analytics-page {
   --analytics-ink: #111111;

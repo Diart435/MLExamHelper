@@ -1060,26 +1060,26 @@ const MaterialsPage = () => {
                           </td>
 
                           {showCourseColumn && (
-                            <td className="col-course">
+                            <td className="col-course" data-label="Курс">
                               <span className="material-course-pill" title={courseTitle ?? ''}>
                                 {courseTitle ?? '—'}
                               </span>
                             </td>
                           )}
 
-                          <td className="col-type">
+                          <td className="col-type" data-label="Тип">
                             <span className="material-type-pill">{material.typeMaterial}</span>
                           </td>
 
-                          <td className="col-size">{formatSize(material.materialSize)}</td>
+                          <td className="col-size" data-label="Размер">{formatSize(material.materialSize)}</td>
 
-                          <td className="col-date">
+                          <td className="col-date" data-label="Дата">
                             <span title={new Date(material.createdAt).toLocaleString('ru-RU')}>
                               {formatDate(material.createdAt)}
                             </span>
                           </td>
 
-                          <td className="col-status">
+                          <td className="col-status" data-label="Статус">
                             <span className={`material-status ${meta.className}`}>
                               {status === 'PROCESSING' && (
                                 <span className="material-status__spinner" aria-hidden="true" />
