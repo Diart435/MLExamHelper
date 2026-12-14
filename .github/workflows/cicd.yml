@@ -44,5 +44,6 @@ jobs:
           CORS=${{secrets.CORS}}
           VK_SERVICE_TOKEN=${{secrets.VK_SERVICE_TOKEN}}
           VK_REDIRECT_URI=${{secrets.VK_REDIRECT_URI}}
+          S3_EXTERNAL_URL=${{secrets.S3_EXTERNAL_URL}}
           EOF
           docker compose up -d --build
