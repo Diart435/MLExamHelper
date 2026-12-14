@@ -61,7 +61,9 @@ services:
         mv /tmp/s3-config-final.json /tmp/s3-config.json
         mv /tmp/iam-s3-config-final.json /tmp/iam-s3-config.json
         
-        exec weed server -s3 -s3.port=9000 -s3.config=/tmp/s3-config.json -s3.iam.config=/tmp/iam-s3-config.json -master.volumeSizeLimitMB=100
+        exec weed server -dir=/data \
+          -s3 -s3.port=9000 -s3.config=/tmp/s3-config.json -s3.iam.config=/tmp/iam-s3-config.json \
+          -master.volumeSizeLimitMB=100
     healthcheck:
       test: ["CMD", "wget", "--timeout=3", "--quiet", "--tries=1", "-O", "/dev/null", "http://127.0.0.1:9333/cluster/status"]
       interval: 10s
