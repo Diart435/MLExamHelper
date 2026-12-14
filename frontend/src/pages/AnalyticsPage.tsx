@@ -1,5 +1,4 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
 import './AnalyticsPage.css';
 import { coursesApi, type CourseDto } from '../api/courses';
 import { testsApi, type Difficulty, type TestListItem } from '../api/tests';
@@ -8,11 +7,11 @@ import apiClient from '../api/client';
 /* ===================== КОНСТАНТЫ ===================== */
 
 const PASS_THRESHOLD = 60;
+const WEAK_TOPIC_THRESHOLD = 80;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const BAR_SCALE = 1.4;
 const SAVED_ATTEMPT_PREFIX = 'exam-assistant:saved-attempt:';
 const COURSE_COLORS = ['#8F6DF2', '#7DDBA0', '#E66A6A', '#F1D95A', '#6FB3F2'];
-const DEFAULT_AMOUNTS: AmountKind[] = ['min', 'medium', 'max'];
 
 /* ===================== ФОРМАТ БЭКЕНДА ===================== */
 
@@ -126,13 +125,9 @@ interface DetailData {
 }
 
 type Period = '7d' | '30d' | 'semester' | 'all';
-type AmountKind = 'min' | 'medium' | 'max';
-type TypeFilter = 'all' | 'regular' | 'errors';
 
 interface FilterState {
   period: Period;
-  typeFilter: TypeFilter;
-  amounts: AmountKind[];
   difficulties: Difficulty[];
   courseId: string;
 }
@@ -267,8 +262,6 @@ const pluralTests = (count: number): string => {
 
 const createDefaultFilters = (): FilterState => ({
   period: 'semester',
-  typeFilter: 'all',
-  amounts: [...DEFAULT_AMOUNTS],
   difficulties: [],
   courseId: 'all',
 });
@@ -374,25 +367,8 @@ function buildCourseGroup(key: string, title: string, entries: CourseEntry[]): C
   };
 }
 
-const amountBucket = (count: number | null | undefined): AmountKind | null => {
-  if (count === null || count === undefined) return null;
-  if (count <= 5) return 'min';
-  if (count <= 10) return 'medium';
-  return 'max';
-};
-
-function passesEntryFilters(
-  entry: CourseEntry,
-  amounts: AmountKind[],
-  difficulties: Difficulty[],
-): boolean {
+function passesEntryFilters(entry: CourseEntry, difficulties: Difficulty[]): boolean {
   const meta = entry.meta;
-  const amountsActive = amounts.length > 0 && amounts.length < DEFAULT_AMOUNTS.length;
-
-  if (amountsActive) {
-    const bucket = amountBucket(meta?.questionCount);
-    if (!bucket || !amounts.includes(bucket)) return false;
-  }
 
   if (difficulties.length > 0) {
     if (!meta?.difficulty || !difficulties.includes(meta.difficulty)) return false;
@@ -424,12 +400,6 @@ const PERIOD_DAYS: Record<Period, number | null> = {
   all: null,
 };
 
-const AMOUNT_OPTIONS: { value: AmountKind; label: string }[] = [
-  { value: 'min', label: 'Минимум' },
-  { value: 'medium', label: 'Среднее' },
-  { value: 'max', label: 'Максимум' },
-];
-
 const DIFFICULTY_OPTIONS: { value: Difficulty; label: string }[] = [
   { value: 'easy', label: 'Легкая' },
   { value: 'medium', label: 'Средняя' },
@@ -440,18 +410,6 @@ const DIFFICULTY_LABELS: Record<Difficulty, string> = {
   easy: 'Легкая',
   medium: 'Средняя',
   hard: 'Сложная',
-};
-
-const TYPE_OPTIONS: { value: TypeFilter; label: string }[] = [
-  { value: 'all', label: 'Все' },
-  { value: 'regular', label: 'Обычные' },
-  { value: 'errors', label: 'По ошибкам' },
-];
-
-const TYPE_LABELS: Record<TypeFilter, string> = {
-  all: 'Все',
-  regular: 'Обычные',
-  errors: 'По ошибкам',
 };
 
 const difficultyFilterLabel = (values: Difficulty[]): string => {
@@ -511,7 +469,6 @@ const DetailChart = ({ points }: { points: { score: number; title: string }[] })
 /* ===================== СТРАНИЦА ===================== */
 
 const AnalyticsPage = () => {
-  const navigate = useNavigate();
   const filterRef = useRef<HTMLDivElement | null>(null);
 
   const [courses, setCourses] = useState<CourseDto[]>([]);
@@ -627,23 +584,20 @@ const AnalyticsPage = () => {
   }, [summary, metaByTitle, courseById]);
 
   const groups = useMemo(() => {
-    if (
-      (filters.amounts.length === 0 || filters.amounts.length === DEFAULT_AMOUNTS.length) &&
-      filters.difficulties.length === 0
-    ) {
+    if (filters.difficulties.length === 0) {
       return allGroups;
     }
 
     return allGroups
       .map((group) => {
         const entries = group.entries.filter((entry) =>
-          passesEntryFilters(entry, filters.amounts, filters.difficulties),
+          passesEntryFilters(entry, filters.difficulties),
         );
         return entries.length > 0 ? buildCourseGroup(group.key, group.title, entries) : null;
       })
       .filter((group): group is CourseGroup => group !== null)
       .sort((a, b) => b.avg - a.avg);
-  }, [allGroups, filters.amounts, filters.difficulties]);
+  }, [allGroups, filters.difficulties]);
 
   const selectedBase = filters.courseId === 'all'
     ? null
@@ -817,7 +771,10 @@ const AnalyticsPage = () => {
       .slice(0, 5);
 
     const topicRows = topics.length > 0 ? topics : fallback;
-    const weak = [...topicRows].sort((a, b) => a.percent - b.percent).slice(0, 2);
+    const weak = [...topicRows]
+      .filter((topic) => topic.percent < WEAK_TOPIC_THRESHOLD)
+      .sort((a, b) => a.percent - b.percent)
+      .slice(0, 2);
 
     let streak = globalStreak;
     const testIds = new Set<string>();
@@ -840,25 +797,26 @@ const AnalyticsPage = () => {
     };
   }, [selectedGroup, periodStarts, globalStreak]);
 
-  const bestCourses = groups.slice(0, 2);
-  const attentionCourses = [...groups].reverse().slice(0, 2);
+  const bestCourses = groups
+    .filter((group) => group.avg >= 80)
+    .slice(0, 2);
+  const attentionCourses = [...groups]
+    .filter((group) => group.avg < 80)
+    .slice(0, 2);
   const periodLabel = PERIOD_LABELS[filters.period];
   const courseTitleLabel = selectedBase?.title ?? 'Все курсы';
 
   const openPopover = () => {
     setDraft({
       ...filters,
-      amounts: [...filters.amounts],
       difficulties: [...filters.difficulties],
     });
     setPopoverOpen(true);
   };
 
   const applyDraft = () => {
-    const amounts = draft.amounts.length === 0 ? [...DEFAULT_AMOUNTS] : [...draft.amounts];
     const next: FilterState = {
       ...draft,
-      amounts,
       difficulties: [...draft.difficulties],
     };
     setFilters(next);
@@ -871,15 +829,6 @@ const AnalyticsPage = () => {
     setFilters(next);
     setDraft(next);
     setPopoverOpen(false);
-  };
-
-  const toggleAmount = (value: AmountKind) => {
-    setDraft((current) => ({
-      ...current,
-      amounts: current.amounts.includes(value)
-        ? current.amounts.filter((item) => item !== value)
-        : [...current.amounts, value],
-    }));
   };
 
   const toggleDifficulty = (value: Difficulty) => {
@@ -901,13 +850,11 @@ const AnalyticsPage = () => {
     setFilters((current) => ({ ...current, courseId: key }));
   };
 
-  const showAllCourses = () => {
-    setFilters((current) => ({ ...current, courseId: 'all' }));
-  };
-
   const recommendation = detail
     ? detail.avg >= 80
-      ? `Отличный результат! Закрепите «${detail.weakestLabel}», чтобы удерживать средний балл.`
+      ? detail.weak.length === 0
+        ? 'Отличный результат! Все темы пройдены уверенно.'
+        : `Отличный результат! Закрепите «${detail.weakestLabel}», чтобы удерживать средний балл.`
       : `Повторите «${detail.weakestLabel}» и пройдите тест по ошибкам: +${Math.max(
           1,
           Math.round(80 - detail.avg),
@@ -945,23 +892,13 @@ const AnalyticsPage = () => {
             aria-expanded={popoverOpen}
             aria-haspopup="dialog"
           >
-            <span className="analytics-filter-text">Типы: {TYPE_LABELS[filters.typeFilter]}</span>
-            <span className="analytics-caret">▾</span>
-          </button>
-          <button
-            type="button"
-            className="analytics-filter-btn"
-            onClick={openPopover}
-            aria-expanded={popoverOpen}
-            aria-haspopup="dialog"
-          >
             <span className="analytics-filter-text">
               Сложность: {difficultyFilterLabel(filters.difficulties)}
             </span>
             <span className="analytics-caret">▾</span>
           </button>
           <button type="button" className="analytics-reset" onClick={resetAll}>
-            Сбросить
+            Сбросить фильтры
           </button>
         </div>
 
@@ -1014,25 +951,6 @@ const AnalyticsPage = () => {
             </div>
 
             <div className="analytics-popover-section">
-              <h3>Количество вопросов</h3>
-              <div className="analytics-chips">
-                {AMOUNT_OPTIONS.map((option) => (
-                  <button
-                    key={option.value}
-                    type="button"
-                    className={`analytics-chip${
-                      draft.amounts.includes(option.value) ? ' is-active' : ''
-                    }`}
-                    onClick={() => toggleAmount(option.value)}
-                    aria-pressed={draft.amounts.includes(option.value)}
-                  >
-                    {option.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="analytics-popover-section">
               <h3>Сложность теста</h3>
               <div className="analytics-chips">
                 {DIFFICULTY_OPTIONS.map((option) => (
@@ -1049,28 +967,6 @@ const AnalyticsPage = () => {
                   </button>
                 ))}
               </div>
-            </div>
-
-            <div className="analytics-popover-section">
-              <h3>Типы</h3>
-              <div className="analytics-chips">
-                {TYPE_OPTIONS.map((option) => (
-                  <button
-                    key={option.value}
-                    type="button"
-                    className={`analytics-chip${
-                      draft.typeFilter === option.value ? ' is-active' : ''
-                    }`}
-                    onClick={() => setDraft((current) => ({ ...current, typeFilter: option.value }))}
-                    aria-pressed={draft.typeFilter === option.value}
-                  >
-                    {option.label}
-                  </button>
-                ))}
-              </div>
-              <p className="analytics-popover-hint">
-                Тип влияет на подпись фильтра, статистика подбирается по всем доступным тестам.
-              </p>
             </div>
 
             <div className="analytics-popover-actions">
@@ -1171,14 +1067,6 @@ const AnalyticsPage = () => {
                         <p className="analytics-empty-text">Для этого курса пока нет вопросов.</p>
                       )}
                     </div>
-
-                    <button
-                      type="button"
-                      className="analytics-button analytics-button--black analytics-button--wide"
-                      onClick={() => navigate('/tests')}
-                    >
-                      Тест по слабым темам
-                    </button>
                   </>
                 ) : (
                   <p className="analytics-empty-text">По выбранным фильтрам нет тестов этого курса.</p>
@@ -1322,22 +1210,6 @@ const AnalyticsPage = () => {
                     </div>
                   </div>
 
-                  <div className="analytics-side-actions">
-                    <button
-                      type="button"
-                      className="analytics-button analytics-button--ghost"
-                      onClick={showAllCourses}
-                    >
-                      Все курсы
-                    </button>
-                    <button
-                      type="button"
-                      className="analytics-button analytics-button--black"
-                      onClick={() => navigate('/tests')}
-                    >
-                      Тест по ошибкам
-                    </button>
-                  </div>
                 </>
               ) : (
                 <>
@@ -1399,22 +1271,6 @@ const AnalyticsPage = () => {
                     )}
                   </div>
 
-                  <div className="analytics-side-actions">
-                    <button
-                      type="button"
-                      className="analytics-button analytics-button--ghost"
-                      onClick={resetAll}
-                    >
-                      Сбросить фильтры
-                    </button>
-                    <button
-                      type="button"
-                      className="analytics-button analytics-button--black"
-                      onClick={() => navigate('/tests')}
-                    >
-                      Тест по слабым темам
-                    </button>
-                  </div>
                 </>
               )}
             </div>
