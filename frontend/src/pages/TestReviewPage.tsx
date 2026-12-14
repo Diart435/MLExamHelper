@@ -311,7 +311,7 @@ const TestReviewPage = () => {
               <button
                 className="tq-btn tq-btn--ghost tq-btn--block"
                 type="button"
-                onClick={() => navigate('/results', { state: { attemptId } })}
+                onClick={() => navigate(`/attempts/${attemptId}/results`)}
               >
                 К результатам
               </button>

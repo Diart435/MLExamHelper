@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import './MainRegistrationPage.css';
+import AuthShell from '../components/AuthShell';;
 
 const MainRegistrationPage = () => {
   const [email, setEmail] = useState('');
@@ -46,101 +46,94 @@ const MainRegistrationPage = () => {
   };
 
   return (
-    <div className="mr-page">
-      <div className="mr-bolts" />
-      <div className="mr-chevron" />
-      <div className="mr-nav-green" />
-      
-      <div className="mr-nav-black">
-        <button className="mr-nav-logo-btn" type="button" onClick={() => navigate('/welcome')}>
-          <span className="mr-nav-logo-icon" />
-          <span className="mr-nav-logo">ai-помощник</span>
-        </button>
-      </div>
+    <AuthShell>
+      <main className="auth-main">
+        <section className="auth-card">
+        <form className="auth-form" onSubmit={handleSubmit}>
+          <h1 className="auth-title">Регистрация</h1>
 
-      <div className="mr-card" />
-
-      <form className="mr-form" onSubmit={handleSubmit}>
-        <span className="mr-title">Регистрация</span>
-
-        <div className="mr-field-group mr-field-email">
-          <span className="mr-field-label">Почта</span>
-          <div className="mr-field-box">
-            <input
-              className="mr-field-input"
-              type="email"
-              placeholder="пример@gmail.com"
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              required
-              disabled={isLoading}
-            />
+          <div className="auth-field">
+            <span className="auth-label">Почта</span>
+            <div className="auth-box">
+              <input
+                className="auth-input"
+                type="email"
+                placeholder="пример@gmail.com"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                required
+                disabled={isLoading}
+              />
+            </div>
           </div>
-        </div>
 
-        <div className="mr-field-group mr-field-password">
-          <span className="mr-field-label">Пароль</span>
-          <div className="mr-field-box">
-            <input
-              className="mr-field-input"
-              type={showPassword ? 'text' : 'password'}
-              placeholder="введите ваш пароль"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              required
-              disabled={isLoading}
-            />
-            <button
-              type="button"
-              className="mr-eye-btn"
-              onClick={() => setShowPassword(!showPassword)}
-              disabled={isLoading}
-              aria-label={showPassword ? 'Скрыть пароль' : 'Показать пароль'}
-            >
-              <span className="mr-eye-icon" />
-            </button>
+          <div className="auth-field">
+            <span className="auth-label">Пароль</span>
+            <div className="auth-box">
+              <input
+                className="auth-input"
+                type={showPassword ? 'text' : 'password'}
+                placeholder="введите ваш пароль"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                required
+                disabled={isLoading}
+              />
+              <button
+                type="button"
+                className="auth-eye"
+                onClick={() => setShowPassword(!showPassword)}
+                disabled={isLoading}
+                aria-label={showPassword ? 'Скрыть пароль' : 'Показать пароль'}
+              >
+                <span className="auth-eye__icon" />
+              </button>
+            </div>
           </div>
-        </div>
 
-        <div className="mr-field-group mr-field-confirm">
-          <span className="mr-field-label">Подтвердите пароль</span>
-          <div className="mr-field-box">
-            <input
-              className="mr-field-input"
-              type={showConfirmPassword ? 'text' : 'password'}
-              placeholder="повторите пароль"
-              value={confirmPassword}
-              onChange={(e) => setConfirmPassword(e.target.value)}
-              required
-              disabled={isLoading}
-            />
-            <button
-              type="button"
-              className="mr-eye-btn"
-              onClick={() => setShowConfirmPassword(!showConfirmPassword)}
-              disabled={isLoading}
-              aria-label={showConfirmPassword ? 'Скрыть пароль' : 'Показать пароль'}
-            >
-              <span className="mr-eye-icon" />
-            </button>
+          <div className="auth-field">
+            <span className="auth-label">Подтвердите пароль</span>
+            <div className="auth-box">
+              <input
+                className="auth-input"
+                type={showConfirmPassword ? 'text' : 'password'}
+                placeholder="повторите пароль"
+                value={confirmPassword}
+                onChange={(e) => setConfirmPassword(e.target.value)}
+                required
+                disabled={isLoading}
+              />
+              <button
+                type="button"
+                className="auth-eye"
+                onClick={() => setShowConfirmPassword(!showConfirmPassword)}
+                disabled={isLoading}
+                aria-label={showConfirmPassword ? 'Скрыть пароль' : 'Показать пароль'}
+              >
+                <span className="auth-eye__icon" />
+              </button>
+            </div>
           </div>
-        </div>
 
-        <button type="submit" className="mr-submit" disabled={isLoading}>
-          {isLoading ? 'Загрузка...' : 'Далее'}
-        </button>
+          <button type="submit" className="auth-btn auth-btn--primary" disabled={isLoading}>
+            {isLoading ? 'Загрузка...' : 'Далее'}
+          </button>
 
-        <span className="mr-stripe mr-stripe-left mr-stripe-active" />
-        <Link to="/register" className="mr-stripe mr-stripe-right" title="Перейти к шагу 2" />
+          <div className="auth-steps">
+            <span className="auth-step is-active" />
+            <Link to="/register" className="auth-step" title="Перейти к шагу 2" />
+          </div>
 
-        <div className="mr-footer">
-          <span className="mr-footer-line" />
-          <span className="mr-footer-text">Уже есть аккаунт?</span>
-          <Link to="/login" className="mr-footer-link">Войти</Link>
-          <span className="mr-footer-line" />
-        </div>
-      </form>
-    </div>
+          <div className="auth-footer">
+            <span className="auth-footer__line" />
+            <span className="auth-footer__text">Уже есть аккаунт?</span>
+            <Link to="/login" className="auth-footer__link">Войти</Link>
+            <span className="auth-footer__line" />
+          </div>
+        </form>
+        </section>
+      </main>
+    </AuthShell>
   );
 };
 

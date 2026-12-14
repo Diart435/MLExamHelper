@@ -121,3 +121,10 @@
 .tq-dot--ok { background: var(--tqr-ok-bg); border-color: var(--tqr-ok); }
 .tq-dot--bad { background: var(--tqr-bad-bg); border-color: var(--tqr-bad); }
 .tq-dot--partial { background: var(--tq-yellow); border-color: var(--tq-yellow-line); }
+
+/* узкие окна: подпись «Ваш ответ» и значок уходят на строку ниже, текст варианта не сжимается */
+@media (max-width: 480px) {
+  .tqr-option { flex-wrap: wrap; gap: 8px 10px; }
+  .tqr-option .tq-option-text { flex: 1 1 calc(100% - 52px); min-width: 0; }
+  .tqr-option, .tqr-option * { overflow-wrap: anywhere; }
+}

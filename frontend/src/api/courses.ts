@@ -76,6 +76,7 @@ export interface CourseUI {
   materialsCount: number;
   testsCount: number;
   progress: number;
+  grade: number | null;
   createdAt: string;
 }
 
@@ -86,6 +87,7 @@ export const mapCourseDtoToUI = (d: CourseDto, extra: Partial<CourseUI> = {}): C
   materialsCount: 0,
   testsCount: 0,
   progress: 0,
+  grade: null,
   createdAt: new Date().toISOString(),
   ...extra,
 });

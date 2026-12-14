@@ -10,6 +10,7 @@ import {
   mapCourseDtoToUI 
 } from '../api/courses';
 import apiClient from '../api/client';
+import { testsApi, gradeFromPercent } from '../api/tests';
 
 /* ===================== ТИПЫ (UI-модели) ===================== */
 type MaterialStatus = 'done' | 'progress' | 'error';
@@ -416,18 +417,19 @@ const CoursesPage = () => {
       const pageResponse = await coursesApi.getAll(params);
       const uiCourses = await Promise.all(
         pageResponse.content.map(async (dto) => {
-          const [matRes, testRes] = await Promise.allSettled([
+          const [matRes, readinessRes] = await Promise.allSettled([
             apiClient.get<MaterialPage>('/materials', {
               params: { courseId: dto.courseId, page: 0, size: 1 },
             }),
-            apiClient.get<{ totalElements: number }>('/tests', {
-              params: { courseId: dto.courseId, page: 0, size: 1 },
-            }),
+            // число тестов и готовность к сессии: верные ответы / все вопросы тестов курса
+            testsApi.courseReadiness(dto.courseId),
           ]);
 
           return mapCourseDtoToUI(dto, {
             materialsCount: matRes.status === 'fulfilled' ? matRes.value.data.totalElements ?? 0 : 0,
-            testsCount: testRes.status === 'fulfilled' ? testRes.value.data.totalElements ?? 0 : 0,
+            testsCount: readinessRes.status === 'fulfilled' ? readinessRes.value.testsCount : 0,
+            progress: readinessRes.status === 'fulfilled' ? readinessRes.value.percent : 0,
+            grade: readinessRes.status === 'fulfilled' && readinessRes.value.attempted > 0 ? gradeFromPercent(readinessRes.value.percent) : null,
           });
         }),
       );
@@ -519,10 +521,10 @@ const CoursesPage = () => {
             {courses.map((course) => (
               <article key={course.id} className="course-card">
                 <div className="card-header">
-                  <h3 className="card-title">{course.title}</h3>
-                  <span className="card-badge">{course.testsCount}</span>
+                  <h3 className="card-title" title={course.title}>{course.title}</h3>
+                  <span className="card-badge" title={course.grade != null ? `Оценка за курс: ${course.grade}` : 'Оценки пока нет: пройдите хотя бы один тест'}>{course.grade ?? '–'}</span>
                 </div>
-                <p className="card-description">{course.description || 'Нет описания'}</p>
+                <p className="card-description" title={course.description || undefined}>{course.description || 'Нет описания'}</p>
                 <ul className="card-stats-list">
                   <li>• {course.materialsCount} материалов</li>
                   <li>• {course.testsCount} тестов</li>

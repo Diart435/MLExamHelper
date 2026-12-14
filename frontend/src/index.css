@@ -1,19 +1,16 @@
 @import "tailwindcss";
-.page-scaler {
-  width: 100vw;
-  height: 100vh;
-  overflow: hidden;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: linear-gradient(112.92deg, #ffffff 0%, #be9ff6 39.1%, #ffffff 99.19%);
+
+:root {
+  /* высота/ширина окна вместо фиксированной «сцены» */
+  --stage-h: 100dvh;
+  --stage-w: 100vw;
 }
 
-.page-scaler-inner {
-  flex-shrink: 0;
-  transform-origin: center center;
-}
+html, body, #root { margin: 0; min-height: 100%; }
+body { -webkit-text-size-adjust: 100%; overflow-wrap: anywhere; }
 
-body {
-  margin: 0;
+/* Короткие элементы управления не рвём посреди слова и не даём схлопнуться */
+button, th, [class*="badge"], [class*="chip"], [class*="pill"], [class*="btn"] {
+  overflow-wrap: normal; word-break: keep-all;
 }
+button, [class*="badge"], [class*="btn"] { flex-shrink: 0; }

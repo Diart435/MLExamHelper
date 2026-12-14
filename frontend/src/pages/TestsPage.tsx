@@ -312,11 +312,11 @@ const TestsPage = () => {
                 return (
                   <div key={test.id} className="table-row">
                     <div className="col-name font-medium">{test.title}</div>
-                    <div className="col-course">{test.courseName ?? '—'}</div>
-                    <div className="col-date">{formatDate(test.createdAt)}</div>
-                    <div className="col-questions">{test.questionCount ?? '—'}</div>
+                    <div className="col-course" data-label="Курс">{test.courseName ?? '—'}</div>
+                    <div className="col-date" data-label="Дата">{formatDate(test.createdAt)}</div>
+                    <div className="col-questions" data-label="Вопросов">{test.questionCount ?? '—'}</div>
 
-                    <div className="col-grade">
+                    <div className="col-grade" data-label="Оценка">
                       {test.lastGrade != null ? (
                         <span className="grade-badge">{test.lastGrade}</span>
                       ) : (
@@ -324,7 +324,7 @@ const TestsPage = () => {
                       )}
                     </div>
 
-                    <div className="col-status">
+                    <div className="col-status" data-label="Статус">
                       <span className={`status-badge ${view.className}`}>{view.label}</span>
                     </div>
 

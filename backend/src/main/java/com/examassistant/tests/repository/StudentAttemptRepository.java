@@ -17,7 +17,7 @@ public interface StudentAttemptRepository extends JpaRepository<StudentAttempt, 
     Optional<StudentAttempt> findByIdForUpdate(@Param("attemptId") UUID attemptId);
 
     @Query(value = """
-    SELECT DISTINCT ON (sa.test_id) sa.test_id, sa.grade 
+    SELECT DISTINCT ON (sa.test_id) sa.test_id, sa.attempt_id, sa.grade 
     FROM student_attempts sa 
     WHERE sa.user_id = :userId 
       AND sa.test_id IN (:testIds) 

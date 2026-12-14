@@ -1,7 +1,7 @@
 import { useState, type FormEvent, useEffect } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useAuthStore } from '../store/authStore';
-import './RegisterPage.css';
+import AuthShell from '../components/AuthShell';;
 
 const RegisterPage = () => {
   const [firstName, setFirstName] = useState('');
@@ -53,68 +53,61 @@ const RegisterPage = () => {
   };
 
   return (
-    <div className="reg-page">
-      <div className="reg-bolts" />
-      <div className="reg-chevron" />
-      <div className="reg-nav-green" />
-      
-      <div className="reg-nav-black">
-        <button className="reg-nav-logo-btn" type="button" onClick={() => navigate('/welcome')}>
-          <span className="reg-nav-logo-icon" />
-          <span className="reg-nav-logo">ai-помощник</span>
-        </button>
-      </div>
+    <AuthShell>
+      <main className="auth-main">
+        <section className="auth-card">
+        <form className="auth-form" onSubmit={handleSubmit}>
+          <h1 className="auth-title">Регистрация</h1>
 
-      <div className="reg-card" />
-      
-      <form className="reg-form" onSubmit={handleSubmit}>
-        <span className="reg-title">Регистрация</span>
-
-        <div className="reg-field-group reg-field-1">
-          <span className="reg-field-label">Ваше имя</span>
-          <div className="reg-field-box">
-            <input
-              className="reg-field-input"
-              type="text"
-              placeholder="Иван"
-              value={firstName}
-              onChange={(e) => setFirstName(e.target.value)}
-              required
-              disabled={isLoading}
-            />
+          <div className="auth-field">
+            <span className="auth-label">Ваше имя</span>
+            <div className="auth-box">
+              <input
+                className="auth-input"
+                type="text"
+                placeholder="Иван"
+                value={firstName}
+                onChange={(e) => setFirstName(e.target.value)}
+                required
+                disabled={isLoading}
+              />
+            </div>
           </div>
-        </div>
 
-        <div className="reg-field-group reg-field-2">
-          <span className="reg-field-label">Ваша фамилия</span>
-          <div className="reg-field-box">
-            <input
-              className="reg-field-input"
-              type="text"
-              placeholder="Иванов"
-              value={lastName}
-              onChange={(e) => setLastName(e.target.value)}
-              required
-              disabled={isLoading}
-            />
+          <div className="auth-field">
+            <span className="auth-label">Ваша фамилия</span>
+            <div className="auth-box">
+              <input
+                className="auth-input"
+                type="text"
+                placeholder="Иванов"
+                value={lastName}
+                onChange={(e) => setLastName(e.target.value)}
+                required
+                disabled={isLoading}
+              />
+            </div>
           </div>
-        </div>
 
-        <button type="submit" className="reg-submit" disabled={isLoading}>
-          {isLoading ? 'Создание...' : 'Создать аккаунт'}
-        </button>
+          <button type="submit" className="auth-btn auth-btn--primary" disabled={isLoading}>
+            {isLoading ? 'Создание...' : 'Создать аккаунт'}
+          </button>
 
-        <Link to="/main-register" className="reg-stripe reg-stripe-left" title="Вернуться к шагу 1" />
-        <span className="reg-stripe reg-stripe-right reg-stripe-active" />
+          <div className="auth-steps">
+            <Link to="/main-register" className="auth-step" title="Вернуться к шагу 1" />
+            <span className="auth-step is-active" />
+          </div>
 
-        <div className="reg-footer">
-          <span className="reg-footer-line" />
-          <span className="reg-footer-text">Уже есть аккаунт?</span>
-          <Link to="/login" className="reg-footer-link">Войти</Link>
-          <span className="reg-footer-line" />
-        </div>
-      </form>
-    </div>
+          <div className="auth-footer">
+            <span className="auth-footer__line" />
+            <span className="auth-footer__text">Уже есть аккаунт?</span>
+            <Link to="/login" className="auth-footer__link">Войти</Link>
+            <span className="auth-footer__line" />
+          </div>
+        </form>
+        </section>
+      </main>
+    </AuthShell>
   );
 };
 

@@ -38,7 +38,7 @@ const ProtectedRoute = ({ children }: { children: ReactNode }) => {
         display: 'flex', 
         alignItems: 'center', 
         justifyContent: 'center', 
-        height: '100vh',
+        height: 'var(--stage-h)',
         fontFamily: 'Poppins, sans-serif',
         fontSize: '18px',
         color: '#707071'
@@ -74,13 +74,14 @@ function App() {
           <Route path="/courses/:courseId/materials" element={<MaterialsPage />} />
           <Route path="/tests" element={<TestsPage />} />
           <Route path="/tests/:testId/take" element={<TestQuestionPage />} />
+          <Route path="/attempts/:attemptId/results" element={<ResultsPage />} />
           <Route path="/attempts/:attemptId/review" element={<TestReviewPage />} />
-          <Route path="/results" element={<ResultsPage />} />
+
           <Route path="/analytics" element={<AnalyticsPage />} />
           <Route path="/courses/:courseId/tests/create" element={<CreateTestPage />}/>
         </Route>
 
-        <Route path="/" element={<Navigate to="/menu" replace />} />
+        <Route path="/" element={<Navigate to="/welcome" replace />} />
       </Routes>
     </BrowserRouter>
   );

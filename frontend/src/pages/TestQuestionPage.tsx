@@ -3,14 +3,14 @@ import { useNavigate, useOutletContext, useParams } from 'react-router-dom';
 import {
   testsApi, draftStore, testStatusMessage, TYPE_LABEL, DIFFICULTY_LABEL, LETTERS,
   type TestData, type TestQuestion, type AnswerValue, type Answers,
-  savedAttemptStore,
+  savedAttemptStore, attemptTimeStore,
 } from '../api/tests';
 import { useQuestionIndex } from '../utils/useQuestionIndex';
 import './TestQuestionPage.css';
 
 /* ===================== ВСПОМОГАТЕЛЬНОЕ ===================== */
 
-const OPEN_ANSWER_MAX = 30;
+const OPEN_ANSWER_MAX = 140;
 
 const isAnswered = (value: AnswerValue | undefined): boolean =>
   Array.isArray(value) ? value.length > 0 : typeof value === 'string' && value.trim() !== '';
@@ -44,6 +44,7 @@ const TestQuestionPage = () => {
       .getTest(testId)
       .then((data) => {
         if (cancelled) return;
+        attemptTimeStore.begin(testId); // старт замера времени для страницы итогов
         const draft = draftStore.load(testId, data.questions.map((q) => q.id));
         setAnswers(draft.answers);
         setMarked(new Set(draft.marked));
@@ -133,8 +134,8 @@ const TestQuestionPage = () => {
         savedAt: Date.now(),
       });
       draftStore.clear(testId);
-      // Проверка асинхронная: страница разбора сама дождётся результата
-      navigate(`/attempts/${attemptId}/review`, { replace: true });
+      // Проверка асинхронная: страница итогов сама дождётся результата
+      navigate(`/attempts/${attemptId}/results`, { replace: true });
     } catch (err) {
       console.error('Не удалось завершить тест', err);
       setError('Не удалось завершить тест. Попробуйте ещё раз.');

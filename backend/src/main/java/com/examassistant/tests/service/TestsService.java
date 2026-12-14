@@ -133,7 +133,7 @@ public class TestsService implements TestService {
                 response.setLastAttemptId((UUID) attemptData[0]);
 
                 Number gradeNum = (Number) attemptData[1];
-                response.setLastGrade(gradeNum != null ? gradeNum.intValue() : null);
+                response.setLastGrade(gradeNum == null ? null : gradeNum.intValue());
             }
 
             return response;
