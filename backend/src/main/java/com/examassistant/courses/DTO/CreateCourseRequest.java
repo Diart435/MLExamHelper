@@ -15,7 +15,6 @@ public class CreateCourseRequest {
     @Size(min = 1, max = 255, message = "Title must be between 1 and 255 characters")
     private String title;
 
-    @NotBlank(message = "Course description is required")
     @Size(max = 2000, message = "Course description must not exceed 2000 characters")
     private String courseDescription;
 }

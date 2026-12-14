@@ -7,6 +7,7 @@ import lombok.Builder;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 
+import java.time.OffsetDateTime;
 import java.util.UUID;
 
 @Data
@@ -21,4 +22,5 @@ public class TestsResponse {
     private String amountQuestions;
     private UUID lastAttemptId;
     private Integer lastGrade;
+    private OffsetDateTime createdAt;
 }
