@@ -21,10 +21,6 @@ public class TestsResponse {
     private TestDifficulty difficulty;
     private String amountQuestions;
     private UUID lastAttemptId;
-<<<<<<< Updated upstream
-    private int lastGrade;
-=======
     private Integer lastGrade;
     private OffsetDateTime createdAt;
->>>>>>> Stashed changes
 }
