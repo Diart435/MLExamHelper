@@ -44,11 +44,6 @@ services:
       - |
         cp /etc/seaweedfs/s3-config.json /tmp/s3-config.json
         
-        # Плейсхолдеры в шаблонах — вида @@VAR@@. Compose подставляет переменные
-        # в самом файле compose ДО запуска контейнера, поэтому литерал с
-        # dollar-скобками в паттерне sed доехал бы уже подставленным и sed
-        # перестал бы совпадать. @@VAR@@ compose не трогает, а значение в
-        # замену подставляет сам — из .env хоста (тот же, что уходит в env).
         sed -e "s|@@S3_ACCESS_KEY@@|${S3_ACCESS_KEY}|g" \
             -e "s|@@S3_SECRET_KEY@@|${S3_SECRET_KEY}|g" \
             /tmp/s3-config.json > /tmp/s3-config-final.json
@@ -61,16 +56,15 @@ services:
         mv /tmp/s3-config-final.json /tmp/s3-config.json
         mv /tmp/iam-s3-config-final.json /tmp/iam-s3-config.json
         
-        exec weed server -s3 -s3.port=9000 -s3.config=/tmp/s3-config.json -s3.iam.config=/tmp/iam-s3-config.json -master.volumeSizeLimitMB=100
+        exec weed server -dir=/data \
+          -s3 -s3.port=9000 -s3.config=/tmp/s3-config.json -s3.iam.config=/tmp/iam-s3-config.json \
+          -master.volumeSizeLimitMB=100
     healthcheck:
       test: ["CMD", "wget", "--timeout=3", "--quiet", "--tries=1", "-O", "/dev/null", "http://127.0.0.1:9333/cluster/status"]
       interval: 10s
       timeout: 10s
       retries: 6
       start_period: 30s
-    ports:
-      - "9000:9000"
-      - "9333:9333"
     volumes:
       - seaweedfs-data:/data
       - ./s3-config.json:/etc/seaweedfs/s3-config.json:ro
