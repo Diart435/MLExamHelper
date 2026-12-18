@@ -6,7 +6,6 @@ import CabinetLayout from './components/CabinetLayout';
 import LoginPage from './pages/LoginPage';
 import RegisterPage from './pages/RegisterPage';
 import MainRegistrationPage from './pages/MainRegistrationPage';
-import MainPage from './pages/MainPage';
 import SettingsPage from './pages/SettingsPage';
 import CoursesPage from './pages/CoursesPage';
 import MaterialsPage from './pages/MaterialsPage';
@@ -67,7 +66,7 @@ function App() {
         <Route path="/auth/vk/callback" element={<VkCallbackPage />} />
         
         <Route element={<ProtectedRoute><CabinetLayout /></ProtectedRoute>}>
-          <Route path="/menu" element={<MainPage />} />
+          <Route path="/menu" element={<CoursesPage />} />
           <Route path="/menu/settings" element={<SettingsPage />} />
           <Route path="/courses" element={<CoursesPage />} />
           <Route path="/materials" element={<MaterialsPage />} />
