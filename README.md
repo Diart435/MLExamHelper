@@ -618,4 +618,5 @@ Secrets workflow: `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`, `S3_ACCES
 | [VulSil](https://github.com/VulSil) | Илья Ермаков | Backend |
 | [Yeker34](https://github.com/Yeker34) | Андрей Каранда | Frontend |
 | [darvigettad](https://github.com/darvigettad) | Евгений Малёв | QA |
+| [ArsikMarsik](https://github.com/ArsikMarsik) | Арслан | PO, UI/UX, аналитика |
 Отдельное спасибо всем участникам команды MLExamHelper за аналитику, UI/UX, разработку, тестирование и эксплуатацию проекта.
